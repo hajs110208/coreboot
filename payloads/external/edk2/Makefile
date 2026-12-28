@@ -321,6 +321,12 @@ $(EDK2_PATH): $(WORKSPACE)
 			echo "    Checking out $(project_name) revision $(CONFIG_EDK2_TAG_OR_REV)"; \
 			git checkout --detach $(CONFIG_EDK2_TAG_OR_REV) -f; \
 			git submodule update --checkout --recursive; \
+			for dir in $(call strip_quotes,$(CONFIG_EDK2_PATCHES)); do \
+				echo "    Applying patches from $$dir"; \
+				git -c user.name=coreboot -c user.email=coreboot@localhost \
+					-c commit.gpgSign=false am -q --keep-cr --whitespace=nowarn $(top)/$$dir/*.patch || \
+					{ git am --abort; exit 1; }; \
+			done; \
 		else \
 			echo "    Working directory not clean; will not overwrite"; \
 		fi; \
