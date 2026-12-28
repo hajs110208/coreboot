@@ -48,3 +48,28 @@ fi
 cp ./build/UEFIPAYLOAD.fd "$OUT_FD"
 ls -la "$OUT_FD"
 file "$OUT_FD"
+
+# Stock firmware doesn't boot the payload itself, but looks for altfw/list in
+# the CBFS found in the RW_LEGACY region. The CBFS master header contains the
+# location of that region, so an image can only be used by boards with the same
+# flash layout. Create the one for Jasper Lake (dedede), see install-rwl.sh.
+if [ -z "$VARIANT" ]; then
+	OUT_IMG=./rwl_altfw-jsl.bin
+	CBFSTOOL=./build/util/cbfstool/cbfstool
+	TMP=$(mktemp -d)
+	trap 'rm -rf "$TMP"' EXIT
+
+	./build/util/cbfstool/fmaptool src/mainboard/google/dedede/chromeos-dedede-16MiB.fmd "$TMP/fmap"
+	# 0 is the default entry. The parser only stops at the empty line.
+	printf '%s\n' '0;altfw/edk2;edk2;edk2 UEFI bootloader;' \
+		'1;altfw/edk2;edk2;edk2 UEFI bootloader;' '' > "$TMP/list"
+
+	"$CBFSTOOL" "$TMP/rom" create -M "$TMP/fmap" -r COREBOOT,RW_LEGACY
+	# Stock firmware only supports LZMA
+	"$CBFSTOOL" "$TMP/rom" add-payload -r RW_LEGACY -n altfw/edk2 -f "$OUT_FD" -c lzma
+	"$CBFSTOOL" "$TMP/rom" add -r RW_LEGACY -n altfw/list -f "$TMP/list" -t raw
+	# Has to be last, adding files clobbers the pointer to the header
+	"$CBFSTOOL" "$TMP/rom" add-master-header -r RW_LEGACY
+	"$CBFSTOOL" "$TMP/rom" read -r RW_LEGACY -f "$OUT_IMG"
+	"$CBFSTOOL" "$OUT_IMG" print
+fi
