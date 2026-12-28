@@ -90,6 +90,19 @@ config EDK2_TAG_OR_REV
 	  EDK2_REPOSITORY, and in the case of a branch name, prefixed with origin i.e.
 	  "origin/uefipayload_202202"
 
+config EDK2_PATCHES
+	string "Directories containing patches for edk2"
+	help
+	  A space-separated list of directories, relative to the coreboot root
+	  directory. All patches (*.patch) found in them are applied on top of
+	  EDK2_TAG_OR_REV using `git am`.
+
+	  payloads/external/edk2/patches/orientation: Rotate the output if the
+	  panel is mounted sideways.
+
+	  payloads/external/edk2/patches/rwl: Fix the ACPI tables of stock
+	  ChromeOS firmware. Only useful if edk2 is run from RW_LEGACY.
+
 config EDK2_USE_EDK2_PLATFORMS
 	bool "Use edk2-platforms repository"
 	default n
