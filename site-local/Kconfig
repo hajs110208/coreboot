@@ -52,6 +52,10 @@ config PCIEXP_HOTPLUG_IO
 config EDK2_TAG_OR_REV
 	default "6c14abf865e093452edc775651df61775bf99c9f" if EDK2_REPO_MRCHROMEBOX
 
+# The panel is mounted sideways
+config EDK2_PATCHES
+	default "payloads/external/edk2/patches/orientation" if BOARD_GOOGLE_BUGZZY
+
 config EDK2_BOOT_MANAGER_ESCAPE
 	default y
 

@@ -1,0 +1,294 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 01:43:43 +0000
+Subject: [PATCH] MdeModulePkg/UefiBootManagerLib: Start images with a linear
+ framebuffer
+
+Operating systems and their loaders draw to the linear framebuffer of the
+current graphics mode. If the console uses a mode without one, e.g. since
+the output has to be rotated in software, switch to a mode with a linear
+framebuffer before starting a boot option and back again once it returns.
+
+This is a no-op if the current mode already has a linear framebuffer or
+if there's no such mode.
+---
+ .../Library/UefiBootManagerLib/BmBoot.c       |   2 +-
+ .../Library/UefiBootManagerLib/BmGraphics.c   | 197 ++++++++++++++++++
+ .../Library/UefiBootManagerLib/InternalBm.h   |  30 +++
+ .../UefiBootManagerLib/UefiBootManagerLib.inf |   3 +
+ 4 files changed, 231 insertions(+), 1 deletion(-)
+ create mode 100644 MdeModulePkg/Library/UefiBootManagerLib/BmGraphics.c
+
+diff --git a/MdeModulePkg/Library/UefiBootManagerLib/BmBoot.c b/MdeModulePkg/Library/UefiBootManagerLib/BmBoot.c
+index 3ec57529e..dbae9c8cc 100644
+--- a/MdeModulePkg/Library/UefiBootManagerLib/BmBoot.c
++++ b/MdeModulePkg/Library/UefiBootManagerLib/BmBoot.c
+@@ -2191,7 +2191,7 @@ EfiBootManagerBoot (
+ 
+   REPORT_STATUS_CODE (EFI_PROGRESS_CODE, PcdGet32 (PcdProgressCodeOsLoaderStart));
+ 
+-  Status = gBS->StartImage (ImageHandle, &BootOption->ExitDataSize, &BootOption->ExitData);
++  Status = BmStartImage (ImageHandle, BootOption);
+   DEBUG ((DEBUG_INFO | DEBUG_LOAD, "Image Return Status = %r\n", Status));
+   BootOption->Status = Status;
+ 
+diff --git a/MdeModulePkg/Library/UefiBootManagerLib/BmGraphics.c b/MdeModulePkg/Library/UefiBootManagerLib/BmGraphics.c
+new file mode 100644
+index 000000000..c5ad1461b
+--- /dev/null
++++ b/MdeModulePkg/Library/UefiBootManagerLib/BmGraphics.c
+@@ -0,0 +1,197 @@
++/** @file
++  Graphics mode handling when starting a boot option.
++
++  SPDX-License-Identifier: BSD-2-Clause-Patent
++
++**/
++
++#include "InternalBm.h"
++
++/**
++  Get the GOP instance of the console.
++
++  @return  The GOP instance or NULL if there's none.
++**/
++STATIC
++EFI_GRAPHICS_OUTPUT_PROTOCOL *
++BmGetConsoleGraphicsOutput (
++  VOID
++  )
++{
++  EFI_STATUS                    Status;
++  EFI_GRAPHICS_OUTPUT_PROTOCOL  *GraphicsOutput;
++
++  Status = gBS->HandleProtocol (
++                  gST->ConsoleOutHandle,
++                  &gEfiGraphicsOutputProtocolGuid,
++                  (VOID **)&GraphicsOutput
++                  );
++
++  return EFI_ERROR (Status) ? NULL : GraphicsOutput;
++}
++
++/**
++  Change the resolution of the console.
++
++  @param  HorizontalResolution  The new horizontal resolution.
++  @param  VerticalResolution    The new vertical resolution.
++
++  @retval TRUE   The resolution was changed.
++  @retval FALSE  The resolution isn't supported or couldn't be set.
++**/
++STATIC
++BOOLEAN
++BmSetGraphicsResolution (
++  IN UINT32  HorizontalResolution,
++  IN UINT32  VerticalResolution
++  )
++{
++  EFI_STATUS                            Status;
++  EFI_GRAPHICS_OUTPUT_PROTOCOL          *GraphicsOutput;
++  EFI_GRAPHICS_OUTPUT_MODE_INFORMATION  *Info;
++  UINTN                                 SizeOfInfo;
++  UINT32                                ModeNumber;
++  BOOLEAN                               Found;
++  EFI_HANDLE                            *Handles;
++  UINTN                                 HandleCount;
++  UINTN                                 Index;
++
++  GraphicsOutput = BmGetConsoleGraphicsOutput ();
++  if (GraphicsOutput == NULL) {
++    return FALSE;
++  }
++
++  Found = FALSE;
++  for (ModeNumber = 0; ModeNumber < GraphicsOutput->Mode->MaxMode; ModeNumber++) {
++    Status = GraphicsOutput->QueryMode (GraphicsOutput, ModeNumber, &SizeOfInfo, &Info);
++    if (EFI_ERROR (Status)) {
++      continue;
++    }
++
++    Found = (Info->HorizontalResolution == HorizontalResolution) &&
++            (Info->VerticalResolution == VerticalResolution);
++    FreePool (Info);
++    if (Found) {
++      break;
++    }
++  }
++
++  if (!Found || EFI_ERROR (GraphicsOutput->SetMode (GraphicsOutput, ModeNumber))) {
++    return FALSE;
++  }
++
++  //
++  // Restart the console drivers to make them use the new resolution.
++  //
++  Status = PcdSet32S (PcdVideoHorizontalResolution, HorizontalResolution);
++  ASSERT_EFI_ERROR (Status);
++  Status = PcdSet32S (PcdVideoVerticalResolution, VerticalResolution);
++  ASSERT_EFI_ERROR (Status);
++
++  Status = gBS->LocateHandleBuffer (ByProtocol, &gEfiSimpleTextOutProtocolGuid, NULL, &HandleCount, &Handles);
++  if (!EFI_ERROR (Status)) {
++    for (Index = 0; Index < HandleCount; Index++) {
++      gBS->DisconnectController (Handles[Index], NULL, NULL);
++    }
++
++    for (Index = 0; Index < HandleCount; Index++) {
++      gBS->ConnectController (Handles[Index], NULL, NULL, TRUE);
++    }
++
++    FreePool (Handles);
++  }
++
++  return TRUE;
++}
++
++/**
++  Switch to a graphics mode with a linear framebuffer.
++
++  Operating systems and their loaders draw to the framebuffer of the current
++  mode. If it doesn't have one, look for a mode which does. This isn't the case
++  for consoles spanning multiple displays.
++
++  @param  HorizontalResolution  The horizontal resolution of the previous mode.
++  @param  VerticalResolution    The vertical resolution of the previous mode.
++
++  @retval TRUE   The mode was changed.
++  @retval FALSE  The mode wasn't changed.
++**/
++STATIC
++BOOLEAN
++BmEnterLinearGraphicsMode (
++  OUT UINT32  *HorizontalResolution,
++  OUT UINT32  *VerticalResolution
++  )
++{
++  EFI_STATUS                            Status;
++  EFI_GRAPHICS_OUTPUT_PROTOCOL          *GraphicsOutput;
++  EFI_GRAPHICS_OUTPUT_MODE_INFORMATION  *Info;
++  UINTN                                 SizeOfInfo;
++  UINT32                                ModeNumber;
++  UINT32                                LinearHorizontal;
++  UINT32                                LinearVertical;
++
++  GraphicsOutput = BmGetConsoleGraphicsOutput ();
++  if ((GraphicsOutput == NULL) || (GraphicsOutput->Mode->Info->PixelFormat != PixelBltOnly)) {
++    return FALSE;
++  }
++
++  *HorizontalResolution = GraphicsOutput->Mode->Info->HorizontalResolution;
++  *VerticalResolution   = GraphicsOutput->Mode->Info->VerticalResolution;
++
++  for (ModeNumber = 0; ModeNumber < GraphicsOutput->Mode->MaxMode; ModeNumber++) {
++    Status = GraphicsOutput->QueryMode (GraphicsOutput, ModeNumber, &SizeOfInfo, &Info);
++    if (EFI_ERROR (Status)) {
++      continue;
++    }
++
++    if (Info->PixelFormat == PixelBltOnly) {
++      FreePool (Info);
++      continue;
++    }
++
++    LinearHorizontal = Info->HorizontalResolution;
++    LinearVertical   = Info->VerticalResolution;
++    FreePool (Info);
++    return BmSetGraphicsResolution (LinearHorizontal, LinearVertical);
++  }
++
++  return FALSE;
++}
++
++/**
++  Start the image of a boot option.
++
++  A mode with a linear framebuffer is used while the image is running, except for
++  the boot manager menu. It's part of the firmware and doesn't depend on it.
++
++  @param  ImageHandle  Handle of the image.
++  @param  BootOption   The boot option. Its ExitData and ExitDataSize get updated.
++
++  @return  The status returned by the image.
++**/
++EFI_STATUS
++BmStartImage (
++  IN     EFI_HANDLE                    ImageHandle,
++  IN OUT EFI_BOOT_MANAGER_LOAD_OPTION  *BootOption
++  )
++{
++  EFI_STATUS  Status;
++  BOOLEAN     RestoreMode;
++  UINT32      HorizontalResolution;
++  UINT32      VerticalResolution;
++
++  RestoreMode = FALSE;
++  if (!BmIsBootManagerMenuFilePath (BootOption->FilePath)) {
++    RestoreMode = BmEnterLinearGraphicsMode (&HorizontalResolution, &VerticalResolution);
++  }
++
++  Status = gBS->StartImage (ImageHandle, &BootOption->ExitDataSize, &BootOption->ExitData);
++
++  if (RestoreMode) {
++    BmSetGraphicsResolution (HorizontalResolution, VerticalResolution);
++  }
++
++  return Status;
++}
+diff --git a/MdeModulePkg/Library/UefiBootManagerLib/InternalBm.h b/MdeModulePkg/Library/UefiBootManagerLib/InternalBm.h
+index eb9d7c8d8..1efa5560d 100644
+--- a/MdeModulePkg/Library/UefiBootManagerLib/InternalBm.h
++++ b/MdeModulePkg/Library/UefiBootManagerLib/InternalBm.h
+@@ -466,3 +466,33 @@ BmGetNextLoadOptionBuffer (
+   OUT EFI_DEVICE_PATH_PROTOCOL           **FullPath,
+   OUT UINTN                              *FileSize
+   );
++
++/**
++  Check if it's a Device Path pointing to BootManagerMenu.
++
++  @param  DevicePath     Input device path.
++
++  @retval TRUE   The device path is BootManagerMenu File Device Path.
++  @retval FALSE  The device path is NOT BootManagerMenu File Device Path.
++**/
++BOOLEAN
++BmIsBootManagerMenuFilePath (
++  EFI_DEVICE_PATH_PROTOCOL  *DevicePath
++  );
++
++/**
++  Start the image of a boot option.
++
++  A mode with a linear framebuffer is used while the image is running, except for
++  the boot manager menu. It's part of the firmware and doesn't depend on it.
++
++  @param  ImageHandle  Handle of the image.
++  @param  BootOption   The boot option. Its ExitData and ExitDataSize get updated.
++
++  @return  The status returned by the image.
++**/
++EFI_STATUS
++BmStartImage (
++  IN     EFI_HANDLE                    ImageHandle,
++  IN OUT EFI_BOOT_MANAGER_LOAD_OPTION  *BootOption
++  );
+diff --git a/MdeModulePkg/Library/UefiBootManagerLib/UefiBootManagerLib.inf b/MdeModulePkg/Library/UefiBootManagerLib/UefiBootManagerLib.inf
+index 447fda7fe..2f417f5fe 100644
+--- a/MdeModulePkg/Library/UefiBootManagerLib/UefiBootManagerLib.inf
++++ b/MdeModulePkg/Library/UefiBootManagerLib/UefiBootManagerLib.inf
+@@ -36,6 +36,7 @@
+   BmLoadOption.c
+   BmHotkey.c
+   BmDriverHealth.c
++  BmGraphics.c
+   InternalBm.h
+ 
+ [Packages]
+@@ -119,4 +120,6 @@
+   gEfiMdeModulePkgTokenSpaceGuid.PcdBootManagerMenuFile                     ## CONSUMES
+   gEfiMdeModulePkgTokenSpaceGuid.PcdDriverHealthConfigureForm               ## SOMETIMES_CONSUMES
+   gEfiMdeModulePkgTokenSpaceGuid.PcdMaxRepairCount                          ## CONSUMES
++  gEfiMdeModulePkgTokenSpaceGuid.PcdVideoHorizontalResolution               ## SOMETIMES_PRODUCES
++  gEfiMdeModulePkgTokenSpaceGuid.PcdVideoVerticalResolution                 ## SOMETIMES_PRODUCES
+   gEfiMdeModulePkgTokenSpaceGuid.PcdPrioritizeInternal

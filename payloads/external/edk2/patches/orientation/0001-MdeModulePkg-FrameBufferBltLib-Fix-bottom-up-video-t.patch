@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 01:43:43 +0000
+Subject: [PATCH] MdeModulePkg/FrameBufferBltLib: Fix bottom-up video to video
+ copy
+
+To copy a rectangle starting at its last line, the pointers were advanced
+by the full height instead of height - 1. This copied the line below the
+rectangle, which may be beyond the end of the framebuffer, and never
+copied the first one.
+
+This isn't hit when scrolling up a console on an upright panel, as that
+always copies towards lower addresses.
+---
+ MdeModulePkg/Library/FrameBufferBltLib/FrameBufferBltLib.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/MdeModulePkg/Library/FrameBufferBltLib/FrameBufferBltLib.c b/MdeModulePkg/Library/FrameBufferBltLib/FrameBufferBltLib.c
+index 432577bcf..172311d46 100644
+--- a/MdeModulePkg/Library/FrameBufferBltLib/FrameBufferBltLib.c
++++ b/MdeModulePkg/Library/FrameBufferBltLib/FrameBufferBltLib.c
+@@ -623,8 +623,8 @@ FrameBufferBltLibVideoToVideo (
+     //
+     // Copy from last line to avoid source is corrupted by copying
+     //
+-    Source      += Height * LineStride;
+-    Destination += Height * LineStride;
++    Source      += (Height - 1) * LineStride;
++    Destination += (Height - 1) * LineStride;
+     LineStride   = -LineStride;
+   }
+ 
