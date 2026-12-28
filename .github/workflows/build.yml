@@ -1,0 +1,137 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+name: Build firmware
+
+on:
+  push:
+    branches: ['**']
+    paths-ignore: ['Documentation/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  XGCC_DIR: util/crossgcc/xgcc
+  # Don't let the build clone all submodules, each job fetches what it needs.
+  UPDATED_SUBMODULES: 1
+
+jobs:
+  toolchain:
+    name: Toolchain
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    outputs:
+      key: ${{ steps.key.outputs.key }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Determine the cache key
+        id: key
+        run: echo "key=xgcc-i386-ubuntu-24.04-${{ hashFiles('util/crossgcc/Makefile*', 'util/crossgcc/buildgcc', 'util/crossgcc/patches/**', 'util/crossgcc/sum/**') }}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v6
+        id: cache
+        with:
+          path: ${{ env.XGCC_DIR }}
+          key: ${{ steps.key.outputs.key }}
+          lookup-only: true
+
+      - name: Install dependencies
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bison flex g++ m4 zlib1g-dev
+
+      - name: Build the toolchain
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: make crossgcc-i386 CPUS="$(nproc)" BUILDGCC_OPTIONS="-m --nocolor"
+
+  rwl:
+    name: RW_LEGACY payload (${{ matrix.name }})
+    needs: toolchain
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: rwl_payload
+            variant: ''
+          - name: rwl_payload_cml
+            variant: cml
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.XGCC_DIR }}
+          key: ${{ needs.toolchain.outputs.key }}
+          fail-on-cache-miss: true
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends imagemagick nasm uuid-dev
+
+      - name: Fetch submodules
+        run: git submodule update --init --checkout --depth 1 3rdparty/vboot
+
+      - name: Build
+        run: |
+          ./build-rwl_payload.sh ${{ matrix.variant }}
+          sha256sum ${{ matrix.name }}.fd | tee ${{ matrix.name }}.fd.sha256
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.name }}
+          path: |
+            ${{ matrix.name }}.fd
+            ${{ matrix.name }}.fd.sha256
+          if-no-files-found: error
+
+  rom:
+    name: UEFI ROM (${{ matrix.board }})
+    needs: toolchain
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        board: [bugzzy]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The version is derived from the most recent tag.
+          fetch-depth: 0
+          filter: blob:none
+
+      - uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.XGCC_DIR }}
+          key: ${{ needs.toolchain.outputs.key }}
+          fail-on-cache-miss: true
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends imagemagick nasm uuid-dev
+
+      - name: Fetch submodules
+        run: git submodule update --init --checkout --depth 1 3rdparty/blobs 3rdparty/intel-microcode 3rdparty/vboot
+
+      - name: Build
+        run: |
+          ./build-uefi.sh ${{ matrix.board }}
+          mv ../roms roms
+          ls -l roms
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: coreboot_edk2-${{ matrix.board }}
+          path: roms/
+          if-no-files-found: error
