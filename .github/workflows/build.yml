@@ -84,14 +84,22 @@ jobs:
       - name: Build
         run: |
           ./build-rwl_payload.sh ${{ matrix.variant }}
-          sha256sum ${{ matrix.name }}.fd | tee ${{ matrix.name }}.fd.sha256
+          mkdir artifact
+          mv ${{ matrix.name }}.fd artifact/
+          # Only created for the default variant, see build-rwl_payload.sh
+          if [ -f rwl_altfw-jsl.bin ]; then
+            mv rwl_altfw-jsl.bin artifact/
+            cp install-rwl.sh artifact/
+          fi
+          cd artifact
+          for f in *.fd *.bin; do
+            [ ! -f "$f" ] || sha256sum "$f" | tee "$f.sha256"
+          done
 
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.name }}
-          path: |
-            ${{ matrix.name }}.fd
-            ${{ matrix.name }}.fd.sha256
+          path: artifact/
           if-no-files-found: error
 
   rom:
