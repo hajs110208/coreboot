@@ -1,0 +1,782 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 04:33:45 +0000
+Subject: [PATCH] UefiPayloadPkg/GraphicsOutputDxe: Rotate using the hardware
+ on Jasper Lake
+
+Operating systems draw to the linear framebuffer, thus were still rotated
+until loading a display driver. Let the display engine rotate the output
+to provide them with a landscape framebuffer.
+
+This requires a Y-tiled surface, which is made accessible as a linear one
+by using a fence register. i915 and libgfxinit do the same.
+
+Fall back to rotating in software if anything isn't as expected or the
+display engine reports underruns. Show an error code in this case, as
+there's no other way to get this information on production devices.
+---
+ .../GraphicsOutputDxe/GraphicsOutput.c        |  15 +-
+ .../GraphicsOutputDxe/GraphicsOutput.h        |  42 ++
+ .../GraphicsOutputDxe/GraphicsOutputDxe.inf   |   5 +
+ UefiPayloadPkg/GraphicsOutputDxe/HwRotation.c | 575 ++++++++++++++++++
+ UefiPayloadPkg/GraphicsOutputDxe/Rotation.c   |  21 +-
+ 5 files changed, 655 insertions(+), 3 deletions(-)
+ create mode 100644 UefiPayloadPkg/GraphicsOutputDxe/HwRotation.c
+
+diff --git a/UefiPayloadPkg/GraphicsOutputDxe/GraphicsOutput.c b/UefiPayloadPkg/GraphicsOutputDxe/GraphicsOutput.c
+index 81914ecf4..b8abba9ec 100644
+--- a/UefiPayloadPkg/GraphicsOutputDxe/GraphicsOutput.c
++++ b/UefiPayloadPkg/GraphicsOutputDxe/GraphicsOutput.c
+@@ -556,6 +556,13 @@ GraphicsOutputDriverBindingStart (
+     goto FreeMemory;
+   }
+ 
++  //
++  // Let the hardware rotate the output if possible.
++  //
++  if (!EFI_ERROR (HwRotationInitialize (Private, PciIo, GetPanelOrientation ()))) {
++    GraphicsOutputUpdateMode (Private, 0);
++  }
++
+   //
+   // Create the FrameBufferBltLib configuration.
+   //
+@@ -585,7 +592,11 @@ GraphicsOutputDriverBindingStart (
+   //
+   // Offer a landscape mode if the panel is mounted sideways.
+   //
+-  Status = RotationInitialize (Private, GetPanelOrientation ());
++  Status = EFI_UNSUPPORTED;
++  if (!Private->HwRotationActive) {
++    Status = RotationInitialize (Private, GetPanelOrientation ());
++  }
++
+   if (!EFI_ERROR (Status)) {
+     Status = gBS->CreateEventEx (
+                     EVT_NOTIFY_SIGNAL,
+@@ -667,6 +678,7 @@ FreeMemory:
+       }
+ 
+       RotationFree (Private);
++      HwRotationFree (Private);
+       FreePool (Private);
+     }
+   }
+@@ -796,6 +808,7 @@ GraphicsOutputDriverBindingStop (
+     }
+ 
+     RotationFree (Private);
++    HwRotationFree (Private);
+     mDriverStarted = FALSE;
+   } else {
+     Status = gBS->OpenProtocol (
+diff --git a/UefiPayloadPkg/GraphicsOutputDxe/GraphicsOutput.h b/UefiPayloadPkg/GraphicsOutputDxe/GraphicsOutput.h
+index 81a098dc7..d9a9dbe87 100644
+--- a/UefiPayloadPkg/GraphicsOutputDxe/GraphicsOutput.h
++++ b/UefiPayloadPkg/GraphicsOutputDxe/GraphicsOutput.h
+@@ -42,6 +42,11 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
+ #define GRAPHICS_OUTPUT_MODE_ROTATED  0
+ #define GRAPHICS_OUTPUT_MODE_NATIVE   1
+ 
++//
++// Number of registers saved by HwRotationInitialize()
++//
++#define HW_ROTATION_REGISTERS  17
++
+ typedef struct {
+   UINT32                                  Signature;
+   EFI_HANDLE                              GraphicsOutputHandle;
+@@ -64,6 +69,11 @@ typedef struct {
+   UINTN                                   RotationBufferPages;
+   EFI_EVENT                               ReadyToBootEvent;
+   EFI_GRAPHICS_OUTPUT_BLT_PIXEL           *ConvertedLogo;
++  BOOLEAN                                 HwRotationActive;
++  UINT32                                  HwRotationError;
++  UINTN                                   HwRotationMmio;
++  UINTN                                   HwRotationFence;
++  UINT32                                  HwRotationSaved[HW_ROTATION_REGISTERS];
+ } GRAPHICS_OUTPUT_PRIVATE_DATA;
+ 
+ #define GRAPHICS_OUTPUT_PRIVATE_DATA_SIGNATURE  SIGNATURE_32 ('g', 'g', 'o', 'p')
+@@ -96,6 +106,38 @@ GetPanelOrientation (
+   VOID
+   );
+ 
++/**
++  Let the display engine rotate the output.
++
++  Has to be called after setting up the native mode. It's replaced by a landscape
++  mode with a linear framebuffer if successful and stays unmodified otherwise.
++
++  @param[in, out] Private       Pointer to the driver's private data.
++  @param[in]      PciIo         The graphics device.
++  @param[in]      Orientation   Orientation of the panel.
++
++  @retval EFI_SUCCESS       The output is being rotated.
++  @retval EFI_UNSUPPORTED   This isn't supported by the device or not required.
++  @retval other             It should be supported, but something isn't as expected.
++                            HwRotationError tells what.
++**/
++EFI_STATUS
++HwRotationInitialize (
++  IN OUT GRAPHICS_OUTPUT_PRIVATE_DATA  *Private,
++  IN     EFI_PCI_IO_PROTOCOL           *PciIo,
++  IN     FRAME_BUFFER_ORIENTATION      Orientation
++  );
++
++/**
++  Restore the configuration used before HwRotationInitialize().
++
++  @param[in, out] Private   Pointer to the driver's private data.
++**/
++VOID
++HwRotationFree (
++  IN OUT GRAPHICS_OUTPUT_PRIVATE_DATA  *Private
++  );
++
+ /**
+   Set up the landscape mode. The driver falls back to the native mode only if
+   this fails.
+diff --git a/UefiPayloadPkg/GraphicsOutputDxe/GraphicsOutputDxe.inf b/UefiPayloadPkg/GraphicsOutputDxe/GraphicsOutputDxe.inf
+index 077afe927..c5fdd5916 100644
+--- a/UefiPayloadPkg/GraphicsOutputDxe/GraphicsOutputDxe.inf
++++ b/UefiPayloadPkg/GraphicsOutputDxe/GraphicsOutputDxe.inf
+@@ -28,6 +28,9 @@
+   ComponentName.c
+   Rotation.c
+ 
++[Sources.IA32, Sources.X64]
++  HwRotation.c
++
+ [Packages]
+   MdePkg/MdePkg.dec
+   MdeModulePkg/MdeModulePkg.dec
+@@ -42,6 +45,8 @@
+   BaseMemoryLib
+   DevicePathLib
+   FrameBufferBltLib
++  BaseLib
++  IoLib
+   UefiLib
+   HobLib
+ 
+diff --git a/UefiPayloadPkg/GraphicsOutputDxe/HwRotation.c b/UefiPayloadPkg/GraphicsOutputDxe/HwRotation.c
+new file mode 100644
+index 000000000..88be89914
+--- /dev/null
++++ b/UefiPayloadPkg/GraphicsOutputDxe/HwRotation.c
+@@ -0,0 +1,575 @@
++/** @file
++  Hardware rotation for Intel Jasper Lake.
++
++  Software rotation can't be used by operating systems, as they draw to a linear
++  framebuffer. Let the display engine rotate the output instead:
++
++  - The display engine is only able to rotate Y-tiled surfaces by 90 degrees and
++    expects the pages of the surface to be rotated already. Create such a mapping
++    in the global GTT (GGTT).
++  - A second mapping contains the pages in their regular order. A fence register
++    makes it look like a linear framebuffer when accessed through the aperture.
++
++  This is the same what i915 and libgfxinit do. Everything is checked before
++  touching the plane, including the tiling. The previous configuration is restored
++  if the display engine isn't happy with the new one, so there's always a working
++  framebuffer.
++
++  SPDX-License-Identifier: BSD-2-Clause-Patent
++
++**/
++
++#include "GraphicsOutput.h"
++
++#include <Library/IoLib.h>
++
++//
++// PCI configuration space
++//
++#define PCI_GTTMMADR           0x10
++#define PCI_GMADR              0x18
++#define PCI_GMCH_CTRL          0x50
++#define   GMCH_CTRL_GMS(x)     (((x) >> 8) & 0xFF)
++#define PCI_BDSM               0xC0
++
++//
++// Registers, relative to GTTMMADR. Only pipe A, plane 1 is used.
++//
++#define PIPE_STATUS            0x70058
++#define   PIPE_STATUS_UNDERRUN BIT31
++#define CUR_BUF_CFG            0x7017C
++#define PLANE_CTL              0x70180
++#define   PLANE_CTL_ENABLE     BIT31
++#define   PLANE_CTL_FORMAT     0x0F800000
++#define   PLANE_CTL_XRGB_8888  0x04000000
++#define   PLANE_CTL_KEY        (BIT22 | BIT21)
++#define   PLANE_CTL_DECOMPRESS BIT15
++#define   PLANE_CTL_TILING     (BIT12 | BIT11 | BIT10)
++#define   PLANE_CTL_Y_TILED    BIT12
++#define   PLANE_CTL_ASYNC_FLIP BIT9
++#define   PLANE_CTL_FLIP_X     BIT8
++#define   PLANE_CTL_ROTATION   (BIT1 | BIT0)
++#define   PLANE_CTL_ROTATE_90  1        // clockwise
++#define   PLANE_CTL_ROTATE_270 3
++#define PLANE_STRIDE           0x70188
++#define PLANE_POS              0x7018C
++#define PLANE_SIZE             0x70190
++#define PLANE_SURF             0x7019C
++#define PLANE_OFFSET           0x701A4
++#define PLANE_SURFLIVE         0x701AC
++#define PLANE_AUX_DIST         0x701C0
++#define PLANE_WM(Level)        (0x70240 + (Level) * 4)
++#define   PLANE_WM_LEVELS      8
++#define   PLANE_WM_ENABLE      BIT31
++#define   PLANE_WM_LINES_SHIFT 14
++#define PLANE_WM_TRANS         0x70268
++#define PLANE_BUF_CFG          0x7027C
++#define   BUF_CFG_START(x)     ((x) & 0xFFF)
++#define   BUF_CFG_END(x)       (((x) >> 16) & 0xFFF)
++#define PIPE_OFFSET            0x1000
++#define PIPE_COUNT             3
++#define FENCE_LO(Fence)        (0x100000 + (Fence) * 8)
++#define FENCE_HI(Fence)        (0x100004 + (Fence) * 8)
++#define   FENCE_COUNT          32
++#define   FENCE_Y_TILED        BIT1
++#define   FENCE_VALID          BIT0
++#define GFX_FLSH_CNTL          0x101008
++#define GGTT                   0x800000
++#define   GGTT_VALID           BIT0
++#define   GGTT_ADDRESS         0x7FFFFFF000ULL
++
++//
++// A Y-tile consists of 8 columns, each 16 bytes wide and 32 lines high
++//
++#define TILE_WIDTH             128
++#define TILE_HEIGHT            32
++#define TILE_COLUMN            16
++
++#define BYTES_PER_PIXEL        4
++#define SURFACE_ALIGNMENT      SIZE_1MB
++#define GUARD_PAGES            128      // The display engine prefetches PTEs
++#define STOLEN_RESERVED        SIZE_8MB // Used by the GPU, at the end
++#define DBUF_BLOCK_SIZE        512
++#define DBUF_BLOCKS            1024     // First slice only
++#define FRAME_TIME             17000    // us
++
++STATIC CONST UINT16  mJasperLakeIds[] = { 0x4E51, 0x4E55, 0x4E57, 0x4E61, 0x4E71 };
++
++//
++// Registers of the plane which are modified, PLANE_SURF has to be last as it arms
++// the others.
++//
++STATIC CONST UINT32  mPlaneRegisters[HW_ROTATION_REGISTERS] = {
++  PLANE_WM (0),   PLANE_WM (1), PLANE_WM (2), PLANE_WM (3), PLANE_WM (4), PLANE_WM (5),
++  PLANE_WM (6),   PLANE_WM (7), PLANE_WM_TRANS,
++  PLANE_BUF_CFG,  PLANE_STRIDE, PLANE_POS,    PLANE_SIZE,   PLANE_OFFSET, PLANE_AUX_DIST,
++  PLANE_CTL,      PLANE_SURF
++};
++
++/**
++  Write a set of plane registers and wait until they are in use.
++
++  @param[in]  Mmio     Address of GTTMMADR.
++  @param[in]  Values   Values for mPlaneRegisters.
++
++  @retval TRUE   The display engine uses the new surface.
++  @retval FALSE  Timeout.
++**/
++STATIC
++BOOLEAN
++UpdatePlane (
++  IN UINTN         Mmio,
++  IN CONST UINT32  *Values
++  )
++{
++  UINTN  Index;
++
++  for (Index = 0; Index < HW_ROTATION_REGISTERS; Index++) {
++    MmioWrite32 (Mmio + mPlaneRegisters[Index], Values[Index]);
++  }
++
++  for (Index = 0; Index < 100; Index++) {
++    if (((MmioRead32 (Mmio + PLANE_SURFLIVE) ^ Values[HW_ROTATION_REGISTERS - 1]) & ~(UINT32)EFI_PAGE_MASK) == 0) {
++      return TRUE;
++    }
++
++    gBS->Stall (1000);
++  }
++
++  return FALSE;
++}
++
++/**
++  Get the value of a register from an array matching mPlaneRegisters.
++
++  @param[in]  Values     The array.
++  @param[in]  Register   The register.
++
++  @return  Pointer to its value.
++**/
++STATIC
++UINT32 *
++PlaneValue (
++  IN UINT32  *Values,
++  IN UINT32  Register
++  )
++{
++  UINTN  Index;
++
++  for (Index = 0; mPlaneRegisters[Index] != Register; Index++) {
++  }
++
++  return &Values[Index];
++}
++
++/**
++  Get the size of the aperture.
++
++  @param[in]  PciIo   The PCI device.
++  @param[in]  Base    Address of the aperture.
++
++  @return  The size in bytes or 0 if it can't be determined.
++**/
++STATIC
++UINT64
++GetApertureSize (
++  IN EFI_PCI_IO_PROTOCOL  *PciIo,
++  IN UINT64               Base
++  )
++{
++  EFI_ACPI_ADDRESS_SPACE_DESCRIPTOR  *Resources;
++  UINT64                             Size;
++  UINT8                              Index;
++
++  Size = 0;
++  for (Index = 0; (Index < MAX_PCI_BAR) && (Size == 0); Index++) {
++    if (EFI_ERROR (PciIo->GetBarAttributes (PciIo, Index, NULL, (VOID **)&Resources))) {
++      continue;
++    }
++
++    if ((Resources->Desc == ACPI_ADDRESS_SPACE_DESCRIPTOR) && (Resources->AddrRangeMin == Base)) {
++      Size = Resources->AddrLen;
++    }
++
++    FreePool (Resources);
++  }
++
++  return Size;
++}
++
++/**
++  Check that the aperture, the GGTT and the fence work as expected.
++
++  Write some pixels using the linear mapping and read them back using the other
++  one. No fence covers the latter, hence it provides access to the tiled data.
++
++  @param[in]  Linear    Address of the linear mapping.
++  @param[in]  Rotated   Address of the mapping with rotated pages.
++  @param[in]  Pitch     Bytes per line.
++  @param[in]  Width     Width in pixels.
++  @param[in]  Height    Height in pixels.
++  @param[in]  TilesY    Height in tiles.
++
++  @retval TRUE   Everything is fine.
++  @retval FALSE  The data read back doesn't match.
++**/
++STATIC
++BOOLEAN
++CheckTiling (
++  IN UINTN  Linear,
++  IN UINTN  Rotated,
++  IN UINTN  Pitch,
++  IN UINTN  Width,
++  IN UINTN  Height,
++  IN UINTN  TilesY
++  )
++{
++  UINTN   Pass;
++  UINTN   Index;
++  UINTN   X;
++  UINTN   Y;
++  UINTN   Page;
++  UINTN   Offset;
++  UINT32  Value;
++
++  for (Pass = 0; Pass < 2; Pass++) {
++    for (Index = 0; Index < 64; Index++) {
++      //
++      // Cover the corners and a diagonal not aligned to the tiles
++      //
++      X     = (Index < 4) ? ((Index & 1) * (Width - 1)) : ((Index * 61) % Width);
++      Y     = (Index < 4) ? ((Index >> 1) * (Height - 1)) : ((Index * 37) % Height);
++      Value = 0x5A0000 | (UINT32)(Index * 0x0101);
++
++      if (Pass == 0) {
++        MmioWrite32 (Linear + Y * Pitch + X * BYTES_PER_PIXEL, Value);
++        continue;
++      }
++
++      X     *= BYTES_PER_PIXEL;
++      Page   = (X / TILE_WIDTH) * TilesY + (TilesY - 1 - Y / TILE_HEIGHT);
++      Offset = ((X % TILE_WIDTH) / TILE_COLUMN) * (TILE_COLUMN * TILE_HEIGHT) +
++               (Y % TILE_HEIGHT) * TILE_COLUMN + (X % TILE_COLUMN);
++      if (MmioRead32 (Rotated + EFI_PAGES_TO_SIZE (Page) + Offset) != Value) {
++        return FALSE;
++      }
++    }
++
++    AsmWbinvd ();
++  }
++
++  return TRUE;
++}
++
++/**
++  Let the display engine rotate the output.
++
++  Has to be called after setting up the native mode. It's replaced by a landscape
++  mode with a linear framebuffer if successful and stays unmodified otherwise.
++
++  @param[in, out] Private       Pointer to the driver's private data.
++  @param[in]      PciIo         The graphics device.
++  @param[in]      Orientation   Orientation of the panel.
++
++  @retval EFI_SUCCESS       The output is being rotated.
++  @retval EFI_UNSUPPORTED   This isn't supported by the device or not required.
++  @retval other             It should be supported, but something isn't as expected.
++                            HwRotationError tells what.
++**/
++EFI_STATUS
++HwRotationInitialize (
++  IN OUT GRAPHICS_OUTPUT_PRIVATE_DATA  *Private,
++  IN     EFI_PCI_IO_PROTOCOL           *PciIo,
++  IN     FRAME_BUFFER_ORIENTATION      Orientation
++  )
++{
++  EFI_STATUS                            Status;
++  EFI_GRAPHICS_OUTPUT_MODE_INFORMATION  *Info;
++  PCI_TYPE00                            Pci;
++  UINT64                                Mmio64;
++  UINT64                                Aperture;
++  UINT64                                ApertureSize;
++  UINT64                                Stolen;
++  UINT64                                StolenSize;
++  UINT64                                OldPhys;
++  UINT64                                NewPhys;
++  UINT64                                Pte;
++  UINT32                                New[HW_ROTATION_REGISTERS];
++  UINT32                                *Old;
++  UINT32                                Data32;
++  UINT16                                Data16;
++  UINTN                                 Mmio;
++  UINTN                                 Index;
++  UINTN                                 Width;
++  UINTN                                 Height;
++  UINTN                                 Pitch;
++  UINTN                                 TilesX;
++  UINTN                                 TilesY;
++  UINTN                                 Pages;
++  UINTN                                 OldPages;
++  UINTN                                 OldOffset;
++  UINTN                                 LinearOffset;
++  UINTN                                 RotatedOffset;
++  UINTN                                 Page;
++  UINTN                                 Fence;
++  UINTN                                 Blocks;
++  UINTN                                 Start;
++  UINTN                                 End;
++
++  if (Orientation == FrameBufferOrientationNormal) {
++    return EFI_UNSUPPORTED;
++  }
++
++  Status = PciIo->Pci.Read (PciIo, EfiPciIoWidthUint8, 0, sizeof (Pci), &Pci);
++  if (EFI_ERROR (Status) || (Pci.Hdr.VendorId != 0x8086)) {
++    return EFI_UNSUPPORTED;
++  }
++
++  for (Index = 0; Index < ARRAY_SIZE (mJasperLakeIds); Index++) {
++    if (Pci.Hdr.DeviceId == mJasperLakeIds[Index]) {
++      break;
++    }
++  }
++
++  if (Index == ARRAY_SIZE (mJasperLakeIds)) {
++    return EFI_UNSUPPORTED;
++  }
++
++  Info = &Private->NativeInfo;
++  Old  = Private->HwRotationSaved;
++
++  //
++  // Get the location of the registers, the aperture and the stolen memory
++  //
++  Private->HwRotationError = 1;
++  Status                   = PciIo->Pci.Read (PciIo, EfiPciIoWidthUint32, PCI_GTTMMADR, 2, &Mmio64);
++  Status                  |= PciIo->Pci.Read (PciIo, EfiPciIoWidthUint32, PCI_GMADR, 2, &Aperture);
++  Status                  |= PciIo->Pci.Read (PciIo, EfiPciIoWidthUint32, PCI_BDSM, 2, &Stolen);
++  Status                  |= PciIo->Pci.Read (PciIo, EfiPciIoWidthUint16, PCI_GMCH_CTRL, 1, &Data16);
++  if (Status != EFI_SUCCESS) {
++    return EFI_DEVICE_ERROR;
++  }
++
++  Mmio         = (UINTN)(Mmio64 & ~0xFULL);
++  Aperture    &= ~0xFULL;
++  ApertureSize = GetApertureSize (PciIo, Aperture);
++  Stolen      &= ~(UINT64)(SIZE_1MB - 1);
++  Data32       = GMCH_CTRL_GMS (Data16);
++  StolenSize   = (Data32 < 0xF0) ? MultU64x32 (SIZE_32MB, Data32) : MultU64x32 (SIZE_4MB, Data32 - 0xF0 + 1);
++  if ((Mmio == 0) || (ApertureSize == 0) || (StolenSize <= STOLEN_RESERVED)) {
++    return EFI_DEVICE_ERROR;
++  }
++
++  //
++  // The plane has to show the framebuffer set up by the bootloader
++  //
++  Private->HwRotationError = 2;
++  for (Index = 0; Index < HW_ROTATION_REGISTERS; Index++) {
++    Old[Index] = MmioRead32 (Mmio + mPlaneRegisters[Index]);
++  }
++
++  OldOffset = *PlaneValue (Old, PLANE_SURF) & ~(UINT32)EFI_PAGE_MASK;
++  if (((*PlaneValue (Old, PLANE_CTL) &
++        (PLANE_CTL_ENABLE | PLANE_CTL_FORMAT | PLANE_CTL_TILING | PLANE_CTL_ROTATION)) !=
++       (PLANE_CTL_ENABLE | PLANE_CTL_XRGB_8888)) ||
++      (*PlaneValue (Old, PLANE_SIZE) !=
++       (((Info->VerticalResolution - 1) << 16) | (Info->HorizontalResolution - 1))) ||
++      (*PlaneValue (Old, PLANE_STRIDE) != Info->PixelsPerScanLine * BYTES_PER_PIXEL / 64) ||
++      (*PlaneValue (Old, PLANE_OFFSET) != 0) ||
++      (Private->FrameBufferBase != Aperture + OldOffset))
++  {
++    return EFI_NOT_FOUND;
++  }
++
++  //
++  // Other displays would show garbage
++  //
++  Private->HwRotationError = 3;
++  for (Index = 1; Index < PIPE_COUNT; Index++) {
++    Data32 = MmioRead32 (Mmio + PLANE_CTL + Index * PIPE_OFFSET);
++    if ((Data32 != MAX_UINT32) && ((Data32 & PLANE_CTL_ENABLE) != 0)) {
++      return EFI_ACCESS_DENIED;
++    }
++  }
++
++  Width  = Info->VerticalResolution;
++  Height = Info->HorizontalResolution;
++  TilesX = (Width * BYTES_PER_PIXEL + TILE_WIDTH - 1) / TILE_WIDTH;
++  TilesY = (Height + TILE_HEIGHT - 1) / TILE_HEIGHT;
++  Pitch  = TilesX * TILE_WIDTH;
++  Pages  = TilesX * TilesY;
++
++  //
++  // Put the new framebuffer behind the old one, which is kept
++  //
++  Private->HwRotationError = 4;
++  OldPages                 = EFI_SIZE_TO_PAGES (Private->FrameBufferSize);
++  Pte                      = MmioRead64 (Mmio + GGTT + (OldOffset >> EFI_PAGE_SHIFT) * sizeof (Pte));
++  OldPhys                  = Pte & GGTT_ADDRESS;
++  NewPhys                  = OldPhys + EFI_PAGES_TO_SIZE (OldPages);
++  if (((Pte & GGTT_VALID) == 0) || (OldPhys < Stolen) ||
++      (NewPhys + EFI_PAGES_TO_SIZE (Pages) > Stolen + StolenSize - STOLEN_RESERVED) ||
++      ((MmioRead64 (Mmio + GGTT + ((OldOffset >> EFI_PAGE_SHIFT) + OldPages - 1) * sizeof (Pte)) & GGTT_ADDRESS) !=
++       NewPhys - EFI_PAGE_SIZE))
++  {
++    return EFI_OUT_OF_RESOURCES;
++  }
++
++  LinearOffset = ALIGN_VALUE (
++                   OldOffset + EFI_PAGES_TO_SIZE (OldPages + GUARD_PAGES),
++                   SURFACE_ALIGNMENT
++                   );
++  RotatedOffset = ALIGN_VALUE (
++                    LinearOffset + EFI_PAGES_TO_SIZE (Pages + GUARD_PAGES),
++                    SURFACE_ALIGNMENT
++                    );
++  if (RotatedOffset + EFI_PAGES_TO_SIZE (Pages + GUARD_PAGES) > ApertureSize) {
++    return EFI_OUT_OF_RESOURCES;
++  }
++
++  //
++  // The line buffer holds multiples of 4 lines. Use a watermark of 8 lines, which
++  // is more than sufficient, and don't use the ones for deeper power states.
++  //
++  Private->HwRotationError = 5;
++  Blocks                   = (Height * BYTES_PER_PIXEL * 4 + DBUF_BLOCK_SIZE - 1) / DBUF_BLOCK_SIZE + 1;
++  Start                    = BUF_CFG_START (*PlaneValue (Old, PLANE_BUF_CFG));
++  End                      = MAX (BUF_CFG_END (*PlaneValue (Old, PLANE_BUF_CFG)), Start + 3 * Blocks + 1);
++  Data32                   = MmioRead32 (Mmio + CUR_BUF_CFG);
++  if ((End >= DBUF_BLOCKS) && (End != BUF_CFG_END (*PlaneValue (Old, PLANE_BUF_CFG)))) {
++    return EFI_BUFFER_TOO_SMALL;
++  }
++
++  if ((Data32 != 0) && (End != BUF_CFG_END (*PlaneValue (Old, PLANE_BUF_CFG))) &&
++      (BUF_CFG_START (Data32) <= End) && (BUF_CFG_END (Data32) >= Start))
++  {
++    return EFI_BUFFER_TOO_SMALL;
++  }
++
++  //
++  // Create the mappings
++  //
++  for (Index = 0; Index < Pages + GUARD_PAGES; Index++) {
++    Page = MIN (Index, Pages - 1);
++    MmioWrite64 (
++      Mmio + GGTT + ((LinearOffset >> EFI_PAGE_SHIFT) + Index) * sizeof (Pte),
++      (NewPhys + EFI_PAGES_TO_SIZE (Page)) | GGTT_VALID
++      );
++
++    //
++    // Rotated clockwise: column by column, starting at the bottom left
++    //
++    Page = (TilesY - 1 - Page % TilesY) * TilesX + Page / TilesY;
++    MmioWrite64 (
++      Mmio + GGTT + ((RotatedOffset >> EFI_PAGE_SHIFT) + Index) * sizeof (Pte),
++      (NewPhys + EFI_PAGES_TO_SIZE (Page)) | GGTT_VALID
++      );
++  }
++
++  MmioRead64 (Mmio + GGTT + (RotatedOffset >> EFI_PAGE_SHIFT) * sizeof (Pte));
++  MmioWrite32 (Mmio + GFX_FLSH_CNTL, 1);
++  MmioRead32 (Mmio + GFX_FLSH_CNTL);
++
++  Private->HwRotationError = 6;
++  for (Fence = 0; Fence < FENCE_COUNT; Fence++) {
++    if ((MmioRead32 (Mmio + FENCE_LO (Fence)) & FENCE_VALID) == 0) {
++      break;
++    }
++  }
++
++  if (Fence == FENCE_COUNT) {
++    return EFI_OUT_OF_RESOURCES;
++  }
++
++  MmioWrite32 (Mmio + FENCE_LO (Fence), 0);
++  MmioWrite32 (
++    Mmio + FENCE_HI (Fence),
++    (UINT32)(LinearOffset + EFI_PAGES_TO_SIZE (Pages - 1)) | (UINT32)(TilesX - 1)
++    );
++  MmioWrite32 (Mmio + FENCE_LO (Fence), (UINT32)LinearOffset | FENCE_Y_TILED | FENCE_VALID);
++  MmioRead32 (Mmio + FENCE_LO (Fence));
++
++  Private->HwRotationMmio  = Mmio;
++  Private->HwRotationFence = Fence;
++  Private->HwRotationError = 7;
++  if (!CheckTiling (
++         (UINTN)Aperture + LinearOffset,
++         (UINTN)Aperture + RotatedOffset,
++         Pitch,
++         Width,
++         Height,
++         TilesY
++         ))
++  {
++    MmioWrite32 (Mmio + FENCE_LO (Fence), 0);
++    return EFI_CRC_ERROR;
++  }
++
++  SetMem32 ((VOID *)((UINTN)Aperture + LinearOffset), Pitch * TilesY * TILE_HEIGHT, 0);
++
++  //
++  // Show it. The size stays the same, as it's defined after rotating.
++  //
++  CopyMem (New, Old, sizeof (New));
++  for (Index = 0; Index < PLANE_WM_LEVELS; Index++) {
++    *PlaneValue (New, PLANE_WM (Index)) = 0;
++  }
++
++  *PlaneValue (New, PLANE_WM (0))    = PLANE_WM_ENABLE | (8 << PLANE_WM_LINES_SHIFT) | (UINT32)(2 * Blocks + 1);
++  *PlaneValue (New, PLANE_WM_TRANS)  = 0;
++  *PlaneValue (New, PLANE_BUF_CFG)   = (UINT32)((End << 16) | Start);
++  *PlaneValue (New, PLANE_STRIDE)    = (UINT32)TilesY;
++  *PlaneValue (New, PLANE_OFFSET)    = (UINT32)(TilesY * TILE_HEIGHT - Height);
++  *PlaneValue (New, PLANE_AUX_DIST)  = 0;
++  *PlaneValue (New, PLANE_CTL)      &= ~(UINT32)(PLANE_CTL_KEY | PLANE_CTL_DECOMPRESS | PLANE_CTL_TILING |
++                                                PLANE_CTL_ASYNC_FLIP | PLANE_CTL_FLIP_X | PLANE_CTL_ROTATION);
++  *PlaneValue (New, PLANE_CTL)      |= PLANE_CTL_Y_TILED;
++  *PlaneValue (New, PLANE_CTL)      |= (Orientation == FrameBufferOrientationRightUp) ?
++                                       PLANE_CTL_ROTATE_90 : PLANE_CTL_ROTATE_270;
++  *PlaneValue (New, PLANE_SURF)      = (UINT32)RotatedOffset;
++
++  Private->HwRotationActive = TRUE;
++  Private->HwRotationError  = 8;
++  if (!UpdatePlane (Mmio, New)) {
++    HwRotationFree (Private);
++    return EFI_TIMEOUT;
++  }
++
++  //
++  // Ignore the frame during which the configuration was changed
++  //
++  Private->HwRotationError = 9;
++  gBS->Stall (2 * FRAME_TIME);
++  MmioWrite32 (Mmio + PIPE_STATUS, PIPE_STATUS_UNDERRUN);
++  gBS->Stall (4 * FRAME_TIME);
++  if ((MmioRead32 (Mmio + PIPE_STATUS) & PIPE_STATUS_UNDERRUN) != 0) {
++    HwRotationFree (Private);
++    return EFI_NOT_READY;
++  }
++
++  Private->HwRotationError   = 0;
++  Private->FrameBufferBase   = Aperture + LinearOffset;
++  Private->FrameBufferSize   = Pitch * Height;
++  Info->HorizontalResolution = (UINT32)Width;
++  Info->VerticalResolution   = (UINT32)Height;
++  Info->PixelsPerScanLine    = (UINT32)(Pitch / BYTES_PER_PIXEL);
++
++  return EFI_SUCCESS;
++}
++
++/**
++  Restore the configuration used before HwRotationInitialize().
++
++  @param[in, out] Private   Pointer to the driver's private data.
++**/
++VOID
++HwRotationFree (
++  IN OUT GRAPHICS_OUTPUT_PRIVATE_DATA  *Private
++  )
++{
++  if (Private->HwRotationActive) {
++    UpdatePlane (Private->HwRotationMmio, Private->HwRotationSaved);
++    MmioWrite32 (Private->HwRotationMmio + FENCE_LO (Private->HwRotationFence), 0);
++    Private->HwRotationActive = FALSE;
++  }
++}
+diff --git a/UefiPayloadPkg/GraphicsOutputDxe/Rotation.c b/UefiPayloadPkg/GraphicsOutputDxe/Rotation.c
+index f9cf6c7e0..cedb51bb8 100644
+--- a/UefiPayloadPkg/GraphicsOutputDxe/Rotation.c
++++ b/UefiPayloadPkg/GraphicsOutputDxe/Rotation.c
+@@ -2,8 +2,9 @@
+   Support for panels which aren't mounted upright.
+ 
+   Tablets and convertibles often use a portrait panel mounted sideways, so
+-  everything drawn to the framebuffer shows up rotated by 90 degrees. For such
+-  panels the GOP offers two modes:
++  everything drawn to the framebuffer shows up rotated by 90 degrees. Unless the
++  hardware is able to handle this (see HwRotation.c), the GOP offers two modes for
++  such panels:
+ 
+     mode 0: landscape. Rotated in software, hence only accessible using Blt().
+             Used by the firmware UI.
+@@ -366,6 +367,22 @@ RotationReadyToBoot (
+ 
+   Private = (GRAPHICS_OUTPUT_PRIVATE_DATA *)Context;
+ 
++  if (Private->HwRotationError != 0) {
++    //
++    // The operating system is going to be rotated. Give the user a chance to see
++    // why, as there's no other way to get this information.
++    //
++    PrintXY (
++      16,
++      16,
++      NULL,
++      NULL,
++      L"Hardware rotation failed, error %d. Please report this.",
++      Private->HwRotationError
++      );
++    gBS->Stall (3 * 1000 * 1000);
++  }
++
+   Status = gBS->LocateProtocol (&gEdkiiBootLogo2ProtocolGuid, NULL, (VOID **)&BootLogo);
+   if (EFI_ERROR (Status)) {
+     return;
