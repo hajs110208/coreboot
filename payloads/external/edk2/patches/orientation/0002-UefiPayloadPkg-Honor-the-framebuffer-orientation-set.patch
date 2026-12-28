@@ -1,0 +1,1072 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 01:43:43 +0000
+Subject: [PATCH] UefiPayloadPkg: Honor the framebuffer orientation set by
+ coreboot
+
+Convertibles like google/bugzzy use a portrait panel which is mounted
+sideways. coreboot reports this using the orientation field of its
+framebuffer record, but it was ignored, so everything was shown rotated
+by 90 degrees.
+
+Pass the orientation on to GraphicsOutputDxe using a HOB and offer an
+additional landscape mode, rotated in software, for such panels. It can
+only be accessed using Blt(), thus the native mode stays available for
+operating systems, which need a linear framebuffer.
+
+The boot logo is converted to panel coordinates before the BGRT is
+created, as operating systems draw it in the native mode.
+---
+ UefiPayloadPkg/BlSupportDxe/BlSupportDxe.c    |  54 ++-
+ UefiPayloadPkg/BlSupportDxe/BlSupportDxe.h    |  12 +
+ UefiPayloadPkg/BlSupportDxe/BlSupportDxe.inf  |   1 +
+ .../GraphicsOutputDxe/GraphicsOutput.c        | 122 +++++-
+ .../GraphicsOutputDxe/GraphicsOutput.h        | 125 +++++-
+ .../GraphicsOutputDxe/GraphicsOutputDxe.inf   |   5 +
+ UefiPayloadPkg/GraphicsOutputDxe/Rotation.c   | 401 ++++++++++++++++++
+ UefiPayloadPkg/Include/Coreboot.h             |   6 +
+ .../Include/Guid/FrameBufferOrientationGuid.h |  29 ++
+ .../Library/CbParseLib/CbParseLib.c           |  42 ++
+ .../Library/CbParseLib/CbParseLib.inf         |   3 +
+ UefiPayloadPkg/UefiPayloadPkg.dec             |   1 +
+ 12 files changed, 765 insertions(+), 36 deletions(-)
+ create mode 100644 UefiPayloadPkg/GraphicsOutputDxe/Rotation.c
+ create mode 100644 UefiPayloadPkg/Include/Guid/FrameBufferOrientationGuid.h
+
+diff --git a/UefiPayloadPkg/BlSupportDxe/BlSupportDxe.c b/UefiPayloadPkg/BlSupportDxe/BlSupportDxe.c
+index 866ca7039..0f5d90b6b 100644
+--- a/UefiPayloadPkg/BlSupportDxe/BlSupportDxe.c
++++ b/UefiPayloadPkg/BlSupportDxe/BlSupportDxe.c
+@@ -39,14 +39,7 @@ BlDxeEntryPoint (
+   GuidHob = GetFirstGuidHob (&gEfiGraphicsInfoHobGuid);
+   if (GuidHob != NULL) {
+     GfxInfo = (EFI_PEI_GRAPHICS_INFO_HOB *)GET_GUID_HOB_DATA (GuidHob);
+-    Status  = PcdSet32S (PcdVideoHorizontalResolution, GfxInfo->GraphicsMode.HorizontalResolution);
+-    ASSERT_EFI_ERROR (Status);
+-    Status = PcdSet32S (PcdVideoVerticalResolution, GfxInfo->GraphicsMode.VerticalResolution);
+-    ASSERT_EFI_ERROR (Status);
+-    Status = PcdSet32S (PcdSetupVideoHorizontalResolution, GfxInfo->GraphicsMode.HorizontalResolution);
+-    ASSERT_EFI_ERROR (Status);
+-    Status = PcdSet32S (PcdSetupVideoVerticalResolution, GfxInfo->GraphicsMode.VerticalResolution);
+-    ASSERT_EFI_ERROR (Status);
++    SetVideoResolution (&GfxInfo->GraphicsMode);
+   }
+ 
+   //
+@@ -91,3 +84,48 @@ BlDxeEntryPoint (
+ 
+   return EFI_SUCCESS;
+ }
++
++/**
++  Set the PCDs defining the video resolution to be used by the firmware UI.
++
++  @param[in] GraphicsMode   The mode set up by the bootloader.
++
++**/
++VOID
++SetVideoResolution (
++  IN EFI_GRAPHICS_OUTPUT_MODE_INFORMATION  *GraphicsMode
++  )
++{
++  EFI_STATUS                     Status;
++  EFI_HOB_GUID_TYPE              *GuidHob;
++  FRAME_BUFFER_ORIENTATION_INFO  *Info;
++  UINT32                         Width;
++  UINT32                         Height;
++
++  Width  = GraphicsMode->HorizontalResolution;
++  Height = GraphicsMode->VerticalResolution;
++
++  //
++  // Use the landscape mode offered by GraphicsOutputDxe if the panel is
++  // mounted sideways.
++  //
++  GuidHob = GetFirstGuidHob (&gUefiPayloadFrameBufferOrientationHobGuid);
++  if (GuidHob != NULL) {
++    Info = (FRAME_BUFFER_ORIENTATION_INFO *)GET_GUID_HOB_DATA (GuidHob);
++    if ((Info->Orientation == FrameBufferOrientationLeftUp) ||
++        (Info->Orientation == FrameBufferOrientationRightUp))
++    {
++      Width  = GraphicsMode->VerticalResolution;
++      Height = GraphicsMode->HorizontalResolution;
++    }
++  }
++
++  Status = PcdSet32S (PcdVideoHorizontalResolution, Width);
++  ASSERT_EFI_ERROR (Status);
++  Status = PcdSet32S (PcdVideoVerticalResolution, Height);
++  ASSERT_EFI_ERROR (Status);
++  Status = PcdSet32S (PcdSetupVideoHorizontalResolution, Width);
++  ASSERT_EFI_ERROR (Status);
++  Status = PcdSet32S (PcdSetupVideoVerticalResolution, Height);
++  ASSERT_EFI_ERROR (Status);
++}
+diff --git a/UefiPayloadPkg/BlSupportDxe/BlSupportDxe.h b/UefiPayloadPkg/BlSupportDxe/BlSupportDxe.h
+index 2359adf0e..02a4792da 100644
+--- a/UefiPayloadPkg/BlSupportDxe/BlSupportDxe.h
++++ b/UefiPayloadPkg/BlSupportDxe/BlSupportDxe.h
+@@ -17,6 +17,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
+ #include <Library/HobLib.h>
+ #include <Library/MemoryAllocationLib.h>
+ 
++#include <Guid/FrameBufferOrientationGuid.h>
+ #include <Guid/SystemResourceTable.h>
+ #include <Guid/AcpiBoardInfoGuid.h>
+ #include <Guid/FirmwareInfoGuid.h>
+@@ -28,3 +29,14 @@ BlArchAdditionalOps (
+   IN EFI_HANDLE        ImageHandle,
+   IN EFI_SYSTEM_TABLE  *SystemTable
+   );
++
++/**
++  Set the PCDs defining the video resolution to be used by the firmware UI.
++
++  @param[in] GraphicsMode   The mode set up by the bootloader.
++
++**/
++VOID
++SetVideoResolution (
++  IN EFI_GRAPHICS_OUTPUT_MODE_INFORMATION  *GraphicsMode
++  );
+diff --git a/UefiPayloadPkg/BlSupportDxe/BlSupportDxe.inf b/UefiPayloadPkg/BlSupportDxe/BlSupportDxe.inf
+index c1fe07363..9dc8aabda 100644
+--- a/UefiPayloadPkg/BlSupportDxe/BlSupportDxe.inf
++++ b/UefiPayloadPkg/BlSupportDxe/BlSupportDxe.inf
+@@ -51,6 +51,7 @@
+   ArmMmuLib
+ 
+ [Guids]
++  gUefiPayloadFrameBufferOrientationHobGuid
+   gUefiAcpiBoardInfoGuid
+   gEfiFirmwareInfoHobGuid
+   gEfiGraphicsInfoHobGuid
+diff --git a/UefiPayloadPkg/GraphicsOutputDxe/GraphicsOutput.c b/UefiPayloadPkg/GraphicsOutputDxe/GraphicsOutput.c
+index 74c1ce12c..81914ecf4 100644
+--- a/UefiPayloadPkg/GraphicsOutputDxe/GraphicsOutput.c
++++ b/UefiPayloadPkg/GraphicsOutputDxe/GraphicsOutput.c
+@@ -27,6 +27,34 @@ EFI_PEI_GRAPHICS_DEVICE_INFO_HOB  mDefaultGraphicsDeviceInfo = {
+ //
+ BOOLEAN  mDriverStarted = FALSE;
+ 
++/**
++  Update the GOP mode structure to reflect the given mode.
++
++  @param  Private       Pointer to the driver's private data.
++  @param  ModeNumber    The mode number.
++**/
++VOID
++GraphicsOutputUpdateMode (
++  IN OUT GRAPHICS_OUTPUT_PRIVATE_DATA  *Private,
++  IN     UINT32                        ModeNumber
++  )
++{
++  EFI_GRAPHICS_OUTPUT_PROTOCOL_MODE  *Mode;
++
++  Mode       = &Private->GraphicsOutputMode;
++  Mode->Mode = ModeNumber;
++
++  if ((Mode->MaxMode > 1) && (ModeNumber == GRAPHICS_OUTPUT_MODE_ROTATED)) {
++    Mode->Info            = &Private->RotatedInfo;
++    Mode->FrameBufferBase = 0;
++    Mode->FrameBufferSize = 0;
++  } else {
++    Mode->Info            = &Private->NativeInfo;
++    Mode->FrameBufferBase = Private->FrameBufferBase;
++    Mode->FrameBufferSize = Private->FrameBufferSize;
++  }
++}
++
+ /**
+   Returns information for an available graphics mode that the graphics device
+   and the set of active video output devices supports.
+@@ -50,12 +78,21 @@ GraphicsOutputQueryMode (
+   OUT EFI_GRAPHICS_OUTPUT_MODE_INFORMATION  **Info
+   )
+ {
++  GRAPHICS_OUTPUT_PRIVATE_DATA  *Private;
++
+   if ((This == NULL) || (Info == NULL) || (SizeOfInfo == NULL) || (ModeNumber >= This->Mode->MaxMode)) {
+     return EFI_INVALID_PARAMETER;
+   }
+ 
++  Private = GRAPHICS_OUTPUT_PRIVATE_FROM_THIS (This);
++
+   *SizeOfInfo = This->Mode->SizeOfInfo;
+-  *Info       = AllocateCopyPool (*SizeOfInfo, This->Mode->Info);
++  if ((This->Mode->MaxMode > 1) && (ModeNumber == GRAPHICS_OUTPUT_MODE_ROTATED)) {
++    *Info = AllocateCopyPool (*SizeOfInfo, &Private->RotatedInfo);
++  } else {
++    *Info = AllocateCopyPool (*SizeOfInfo, &Private->NativeInfo);
++  }
++
+   return EFI_SUCCESS;
+ }
+ 
+@@ -88,6 +125,8 @@ GraphicsOutputSetMode (
+ 
+   Private = GRAPHICS_OUTPUT_PRIVATE_FROM_THIS (This);
+ 
++  GraphicsOutputUpdateMode (Private, ModeNumber);
++
+   Black.Blue     = 0;
+   Black.Green    = 0;
+   Black.Red      = 0;
+@@ -101,8 +140,8 @@ GraphicsOutputSetMode (
+              0,
+              0,
+              0,
+-             This->Mode->Info->HorizontalResolution,
+-             This->Mode->Info->VerticalResolution,
++             Private->NativeInfo.HorizontalResolution,
++             Private->NativeInfo.VerticalResolution,
+              0
+              );
+   return RETURN_ERROR (Status) ? EFI_DEVICE_ERROR : EFI_SUCCESS;
+@@ -156,19 +195,35 @@ GraphicsOutputBlt (
+   // We would not want a timer based event (Cursor, ...) to come in while we are
+   // doing this operation.
+   //
+-  Tpl    = gBS->RaiseTPL (TPL_NOTIFY);
+-  Status = FrameBufferBlt (
+-             Private->FrameBufferBltLibConfigure,
+-             BltBuffer,
+-             BltOperation,
+-             SourceX,
+-             SourceY,
+-             DestinationX,
+-             DestinationY,
+-             Width,
+-             Height,
+-             Delta
+-             );
++  Tpl = gBS->RaiseTPL (TPL_NOTIFY);
++  if (This->Mode->Info == &Private->RotatedInfo) {
++    Status = RotationBlt (
++               Private,
++               BltBuffer,
++               BltOperation,
++               SourceX,
++               SourceY,
++               DestinationX,
++               DestinationY,
++               Width,
++               Height,
++               Delta
++               );
++  } else {
++    Status = FrameBufferBlt (
++               Private->FrameBufferBltLibConfigure,
++               BltBuffer,
++               BltOperation,
++               SourceX,
++               SourceY,
++               DestinationX,
++               DestinationY,
++               Width,
++               Height,
++               Delta
++               );
++  }
++
+   gBS->RestoreTPL (Tpl);
+ 
+   return RETURN_ERROR (Status) ? EFI_INVALID_PARAMETER : EFI_SUCCESS;
+@@ -469,9 +524,10 @@ GraphicsOutputDriverBindingStart (
+     goto CloseProtocols;
+   }
+ 
+-  Private->GraphicsOutputMode.FrameBufferBase = FrameBufferBase;
+-  Private->GraphicsOutputMode.FrameBufferSize = GraphicsInfo->FrameBufferSize;
+-  Private->GraphicsOutputMode.Info            = &GraphicsInfo->GraphicsMode;
++  Private->FrameBufferBase = FrameBufferBase;
++  Private->FrameBufferSize = GraphicsInfo->FrameBufferSize;
++  CopyMem (&Private->NativeInfo, &GraphicsInfo->GraphicsMode, sizeof (Private->NativeInfo));
++  GraphicsOutputUpdateMode (Private, 0);
+ 
+   //
+   // Fix up Mode pointer in GraphicsOutput
+@@ -526,6 +582,24 @@ GraphicsOutputDriverBindingStart (
+     goto RestorePciAttributes;
+   }
+ 
++  //
++  // Offer a landscape mode if the panel is mounted sideways.
++  //
++  Status = RotationInitialize (Private, GetPanelOrientation ());
++  if (!EFI_ERROR (Status)) {
++    Status = gBS->CreateEventEx (
++                    EVT_NOTIFY_SIGNAL,
++                    TPL_NOTIFY,
++                    RotationReadyToBoot,
++                    Private,
++                    &gEfiEventReadyToBootGuid,
++                    &Private->ReadyToBootEvent
++                    );
++    if (EFI_ERROR (Status)) {
++      goto RestorePciAttributes;
++    }
++  }
++
+   Private->DevicePath = AppendDevicePathNode (PciDevicePath, (EFI_DEVICE_PATH_PROTOCOL *)&mGraphicsOutputAdrNode);
+   if (Private->DevicePath == NULL) {
+     Status = EFI_OUT_OF_RESOURCES;
+@@ -588,6 +662,11 @@ FreeMemory:
+         FreePool (Private->FrameBufferBltLibConfigure);
+       }
+ 
++      if (Private->ReadyToBootEvent != NULL) {
++        gBS->CloseEvent (Private->ReadyToBootEvent);
++      }
++
++      RotationFree (Private);
+       FreePool (Private);
+     }
+   }
+@@ -712,6 +791,11 @@ GraphicsOutputDriverBindingStop (
+ 
+     FreePool (Private->DevicePath);
+     FreePool (Private->FrameBufferBltLibConfigure);
++    if (Private->ReadyToBootEvent != NULL) {
++      gBS->CloseEvent (Private->ReadyToBootEvent);
++    }
++
++    RotationFree (Private);
+     mDriverStarted = FALSE;
+   } else {
+     Status = gBS->OpenProtocol (
+diff --git a/UefiPayloadPkg/GraphicsOutputDxe/GraphicsOutput.h b/UefiPayloadPkg/GraphicsOutputDxe/GraphicsOutput.h
+index da14d50e6..81a098dc7 100644
+--- a/UefiPayloadPkg/GraphicsOutputDxe/GraphicsOutput.h
++++ b/UefiPayloadPkg/GraphicsOutputDxe/GraphicsOutput.h
+@@ -14,10 +14,12 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
+ #include <IndustryStandard/Pci.h>
+ #include <IndustryStandard/Acpi.h>
+ #include <Guid/GraphicsInfoHob.h>
++#include <Guid/FrameBufferOrientationGuid.h>
+ #include <Protocol/DriverBinding.h>
+ #include <Protocol/PciIo.h>
+ #include <Protocol/DevicePath.h>
+ #include <Protocol/GraphicsOutput.h>
++#include <Protocol/BootLogo2.h>
+ #include <Protocol/ComponentName.h>
+ #include <Protocol/ComponentName2.h>
+ 
+@@ -33,16 +35,35 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
+ 
+ #define MAX_PCI_BAR  6
+ 
++//
++// Mode numbers if the panel isn't mounted upright. There's only one mode, the
++// native one, otherwise.
++//
++#define GRAPHICS_OUTPUT_MODE_ROTATED  0
++#define GRAPHICS_OUTPUT_MODE_NATIVE   1
++
+ typedef struct {
+-  UINT32                               Signature;
+-  EFI_HANDLE                           GraphicsOutputHandle;
+-  EFI_GRAPHICS_OUTPUT_PROTOCOL         GraphicsOutput;
+-  EFI_GRAPHICS_OUTPUT_PROTOCOL_MODE    GraphicsOutputMode;
+-  EFI_DEVICE_PATH_PROTOCOL             *DevicePath;
+-  EFI_PCI_IO_PROTOCOL                  *PciIo;
+-  UINT64                               PciAttributes;
+-  FRAME_BUFFER_CONFIGURE               *FrameBufferBltLibConfigure;
+-  UINTN                                FrameBufferBltLibConfigureSize;
++  UINT32                                  Signature;
++  EFI_HANDLE                              GraphicsOutputHandle;
++  EFI_GRAPHICS_OUTPUT_PROTOCOL            GraphicsOutput;
++  EFI_GRAPHICS_OUTPUT_PROTOCOL_MODE       GraphicsOutputMode;
++  EFI_DEVICE_PATH_PROTOCOL                *DevicePath;
++  EFI_PCI_IO_PROTOCOL                     *PciIo;
++  UINT64                                  PciAttributes;
++  FRAME_BUFFER_CONFIGURE                  *FrameBufferBltLibConfigure;
++  UINTN                                   FrameBufferBltLibConfigureSize;
++  EFI_PHYSICAL_ADDRESS                    FrameBufferBase;
++  UINTN                                   FrameBufferSize;
++  EFI_GRAPHICS_OUTPUT_MODE_INFORMATION    NativeInfo;
++  //
++  // The following fields are only used if the panel isn't mounted upright.
++  //
++  FRAME_BUFFER_ORIENTATION                Orientation;
++  EFI_GRAPHICS_OUTPUT_MODE_INFORMATION    RotatedInfo;
++  EFI_GRAPHICS_OUTPUT_BLT_PIXEL           *RotationBuffer;
++  UINTN                                   RotationBufferPages;
++  EFI_EVENT                               ReadyToBootEvent;
++  EFI_GRAPHICS_OUTPUT_BLT_PIXEL           *ConvertedLogo;
+ } GRAPHICS_OUTPUT_PRIVATE_DATA;
+ 
+ #define GRAPHICS_OUTPUT_PRIVATE_DATA_SIGNATURE  SIGNATURE_32 ('g', 'g', 'o', 'p')
+@@ -51,3 +72,89 @@ typedef struct {
+ 
+ extern EFI_COMPONENT_NAME_PROTOCOL   mGraphicsOutputComponentName;
+ extern EFI_COMPONENT_NAME2_PROTOCOL  mGraphicsOutputComponentName2;
++
++/**
++  Update the GOP mode structure to reflect the given mode.
++
++  @param  Private       Pointer to the driver's private data.
++  @param  ModeNumber    The mode number.
++**/
++VOID
++GraphicsOutputUpdateMode (
++  IN OUT GRAPHICS_OUTPUT_PRIVATE_DATA  *Private,
++  IN     UINT32                        ModeNumber
++  );
++
++/**
++  Get the orientation of the panel.
++
++  @return  FrameBufferOrientationLeftUp or FrameBufferOrientationRightUp if the
++           panel is mounted sideways, FrameBufferOrientationNormal otherwise.
++**/
++FRAME_BUFFER_ORIENTATION
++GetPanelOrientation (
++  VOID
++  );
++
++/**
++  Set up the landscape mode. The driver falls back to the native mode only if
++  this fails.
++
++  @param  Private       Pointer to the driver's private data. The native mode
++                        has to be set up already.
++  @param  Orientation   Orientation of the panel.
++
++  @retval EFI_SUCCESS            The landscape mode is active.
++  @retval EFI_UNSUPPORTED        The panel isn't mounted sideways.
++  @retval EFI_OUT_OF_RESOURCES   Out of memory.
++**/
++EFI_STATUS
++RotationInitialize (
++  IN OUT GRAPHICS_OUTPUT_PRIVATE_DATA  *Private,
++  IN     FRAME_BUFFER_ORIENTATION      Orientation
++  );
++
++/**
++  Free the resources allocated by RotationInitialize().
++
++  @param  Private       Pointer to the driver's private data.
++**/
++VOID
++RotationFree (
++  IN OUT GRAPHICS_OUTPUT_PRIVATE_DATA  *Private
++  );
++
++/**
++  Blt() implementation for the landscape mode. Has to be called at TPL_NOTIFY.
++
++  See GraphicsOutputBlt() for a description of the parameters.
++
++  @retval RETURN_SUCCESS            The operation was performed.
++  @retval RETURN_INVALID_PARAMETER  The parameters aren't valid.
++**/
++RETURN_STATUS
++RotationBlt (
++  IN     GRAPHICS_OUTPUT_PRIVATE_DATA       *Private,
++  IN OUT EFI_GRAPHICS_OUTPUT_BLT_PIXEL      *BltBuffer  OPTIONAL,
++  IN     EFI_GRAPHICS_OUTPUT_BLT_OPERATION  BltOperation,
++  IN     UINTN                              SourceX,
++  IN     UINTN                              SourceY,
++  IN     UINTN                              DestinationX,
++  IN     UINTN                              DestinationY,
++  IN     UINTN                              Width,
++  IN     UINTN                              Height,
++  IN     UINTN                              Delta
++  );
++
++/**
++  Convert the boot logo to panel coordinates.
++
++  @param[in]  Event    The Event that is being processed.
++  @param[in]  Context  Pointer to the driver's private data.
++**/
++VOID
++EFIAPI
++RotationReadyToBoot (
++  IN EFI_EVENT  Event,
++  IN VOID       *Context
++  );
+diff --git a/UefiPayloadPkg/GraphicsOutputDxe/GraphicsOutputDxe.inf b/UefiPayloadPkg/GraphicsOutputDxe/GraphicsOutputDxe.inf
+index af21095a6..077afe927 100644
+--- a/UefiPayloadPkg/GraphicsOutputDxe/GraphicsOutputDxe.inf
++++ b/UefiPayloadPkg/GraphicsOutputDxe/GraphicsOutputDxe.inf
+@@ -26,10 +26,12 @@
+   GraphicsOutput.h
+   GraphicsOutput.c
+   ComponentName.c
++  Rotation.c
+ 
+ [Packages]
+   MdePkg/MdePkg.dec
+   MdeModulePkg/MdeModulePkg.dec
++  UefiPayloadPkg/UefiPayloadPkg.dec
+ 
+ [LibraryClasses]
+   UefiDriverEntryPoint
+@@ -46,8 +48,11 @@
+ [Guids]
+   gEfiGraphicsInfoHobGuid                       ## CONSUMES ## HOB
+   gEfiGraphicsDeviceInfoHobGuid                 ## CONSUMES ## HOB
++  gUefiPayloadFrameBufferOrientationHobGuid     ## SOMETIMES_CONSUMES ## HOB
++  gEfiEventReadyToBootGuid                      ## SOMETIMES_CONSUMES ## Event
+ 
+ [Protocols]
+   gEfiGraphicsOutputProtocolGuid                ## BY_START
+   gEfiDevicePathProtocolGuid                    ## BY_START
+   gEfiPciIoProtocolGuid                         ## TO_START
++  gEdkiiBootLogo2ProtocolGuid                   ## SOMETIMES_CONSUMES
+diff --git a/UefiPayloadPkg/GraphicsOutputDxe/Rotation.c b/UefiPayloadPkg/GraphicsOutputDxe/Rotation.c
+new file mode 100644
+index 000000000..f9cf6c7e0
+--- /dev/null
++++ b/UefiPayloadPkg/GraphicsOutputDxe/Rotation.c
+@@ -0,0 +1,401 @@
++/** @file
++  Support for panels which aren't mounted upright.
++
++  Tablets and convertibles often use a portrait panel mounted sideways, so
++  everything drawn to the framebuffer shows up rotated by 90 degrees. For such
++  panels the GOP offers two modes:
++
++    mode 0: landscape. Rotated in software, hence only accessible using Blt().
++            Used by the firmware UI.
++    mode 1: the panel's native mode with a linear framebuffer, for operating
++            systems. They need the framebuffer and take care of the orientation
++            in their display driver.
++
++  SPDX-License-Identifier: BSD-2-Clause-Patent
++
++**/
++
++#include "GraphicsOutput.h"
++
++//
++// Number of panel lines rotated at once. 16 pixels are one cache line.
++//
++#define ROTATION_BLOCK_LINES  16
++
++/**
++  Get the orientation of the panel.
++
++  @return  FrameBufferOrientationLeftUp or FrameBufferOrientationRightUp if the
++           panel is mounted sideways, FrameBufferOrientationNormal otherwise.
++**/
++FRAME_BUFFER_ORIENTATION
++GetPanelOrientation (
++  VOID
++  )
++{
++  VOID                           *GuidHob;
++  FRAME_BUFFER_ORIENTATION_INFO  *Info;
++
++  GuidHob = GetFirstGuidHob (&gUefiPayloadFrameBufferOrientationHobGuid);
++  if ((GuidHob == NULL) || (GET_GUID_HOB_DATA_SIZE (GuidHob) < sizeof (*Info))) {
++    return FrameBufferOrientationNormal;
++  }
++
++  Info = (FRAME_BUFFER_ORIENTATION_INFO *)GET_GUID_HOB_DATA (GuidHob);
++  switch (Info->Orientation) {
++    case FrameBufferOrientationLeftUp:
++    case FrameBufferOrientationRightUp:
++      return (FRAME_BUFFER_ORIENTATION)Info->Orientation;
++    default:
++      return FrameBufferOrientationNormal;
++  }
++}
++
++/**
++  Set up the landscape mode. The driver falls back to the native mode only if
++  this fails.
++
++  @param  Private       Pointer to the driver's private data. The native mode
++                        has to be set up already.
++  @param  Orientation   Orientation of the panel.
++
++  @retval EFI_SUCCESS            The landscape mode is active.
++  @retval EFI_UNSUPPORTED        The panel isn't mounted sideways.
++  @retval EFI_OUT_OF_RESOURCES   Out of memory.
++**/
++EFI_STATUS
++RotationInitialize (
++  IN OUT GRAPHICS_OUTPUT_PRIVATE_DATA  *Private,
++  IN     FRAME_BUFFER_ORIENTATION      Orientation
++  )
++{
++  EFI_GRAPHICS_OUTPUT_MODE_INFORMATION  *Native;
++
++  if (Orientation == FrameBufferOrientationNormal) {
++    return EFI_UNSUPPORTED;
++  }
++
++  Native = &Private->NativeInfo;
++
++  Private->RotationBufferPages = EFI_SIZE_TO_PAGES (
++                                   (UINTN)Native->HorizontalResolution * Native->VerticalResolution *
++                                   sizeof (EFI_GRAPHICS_OUTPUT_BLT_PIXEL)
++                                   );
++  Private->RotationBuffer = AllocatePages (Private->RotationBufferPages);
++  if (Private->RotationBuffer == NULL) {
++    return EFI_OUT_OF_RESOURCES;
++  }
++
++  Private->Orientation                      = Orientation;
++  Private->RotatedInfo.Version              = Native->Version;
++  Private->RotatedInfo.HorizontalResolution = Native->VerticalResolution;
++  Private->RotatedInfo.VerticalResolution   = Native->HorizontalResolution;
++  Private->RotatedInfo.PixelFormat          = PixelBltOnly;
++  Private->RotatedInfo.PixelsPerScanLine    = Native->VerticalResolution;
++
++  Private->GraphicsOutputMode.MaxMode = GRAPHICS_OUTPUT_MODE_NATIVE + 1;
++  GraphicsOutputUpdateMode (Private, GRAPHICS_OUTPUT_MODE_ROTATED);
++
++  return EFI_SUCCESS;
++}
++
++/**
++  Free the resources allocated by RotationInitialize().
++
++  @param  Private       Pointer to the driver's private data.
++**/
++VOID
++RotationFree (
++  IN OUT GRAPHICS_OUTPUT_PRIVATE_DATA  *Private
++  )
++{
++  if (Private->RotationBuffer != NULL) {
++    FreePages (Private->RotationBuffer, Private->RotationBufferPages);
++    Private->RotationBuffer = NULL;
++  }
++}
++
++/**
++  Translate a rectangle from landscape to panel coordinates.
++
++  @param[in]      Private  Pointer to the driver's private data.
++  @param[in, out] X        X coordinate of the rectangle.
++  @param[in, out] Y        Y coordinate of the rectangle.
++  @param[in]      Width    Width of the rectangle in landscape coordinates.
++  @param[in]      Height   Height of the rectangle in landscape coordinates.
++
++  @retval TRUE   The coordinates were translated.
++  @retval FALSE  The rectangle is empty or exceeds the screen.
++**/
++BOOLEAN
++RotationTranslate (
++  IN     GRAPHICS_OUTPUT_PRIVATE_DATA  *Private,
++  IN OUT UINTN                         *X,
++  IN OUT UINTN                         *Y,
++  IN     UINTN                         Width,
++  IN     UINTN                         Height
++  )
++{
++  UINTN  ScreenWidth;
++  UINTN  ScreenHeight;
++  UINTN  PanelX;
++  UINTN  PanelY;
++
++  ScreenWidth  = Private->RotatedInfo.HorizontalResolution;
++  ScreenHeight = Private->RotatedInfo.VerticalResolution;
++
++  if ((Width == 0) || (Width > ScreenWidth) || (*X > ScreenWidth - Width) ||
++      (Height == 0) || (Height > ScreenHeight) || (*Y > ScreenHeight - Height))
++  {
++    return FALSE;
++  }
++
++  if (Private->Orientation == FrameBufferOrientationRightUp) {
++    PanelX = ScreenHeight - Height - *Y;
++    PanelY = *X;
++  } else {
++    PanelX = *Y;
++    PanelY = ScreenWidth - Width - *X;
++  }
++
++  *X = PanelX;
++  *Y = PanelY;
++
++  return TRUE;
++}
++
++/**
++  Rotate an image between its landscape and its panel representation.
++
++  @param[in]      Orientation  Orientation of the panel.
++  @param[in]      ToPanel      Direction of the conversion.
++  @param[in, out] Image        The landscape image.
++  @param[in]      Stride       Pixels per line of the landscape image.
++  @param[in]      Width        Width of the landscape image.
++  @param[in]      Height       Height of the landscape image.
++  @param[in, out] PanelImage   The panel image, Height pixels wide and Width
++                               pixels high.
++**/
++VOID
++RotationConvert (
++  IN     FRAME_BUFFER_ORIENTATION       Orientation,
++  IN     BOOLEAN                        ToPanel,
++  IN OUT EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *Image,
++  IN     UINTN                          Stride,
++  IN     UINTN                          Width,
++  IN     UINTN                          Height,
++  IN OUT EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *PanelImage
++  )
++{
++  EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *ImagePixel;
++  EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *PanelPixel;
++  UINTN                          Block;
++  UINTN                          BlockEnd;
++  UINTN                          Column;
++  UINTN                          Line;
++
++  for (Block = 0; Block < Width; Block = BlockEnd) {
++    BlockEnd = MIN (Block + ROTATION_BLOCK_LINES, Width);
++    for (Column = 0; Column < Height; Column++) {
++      for (Line = Block; Line < BlockEnd; Line++) {
++        PanelPixel = &PanelImage[Line * Height + Column];
++        if (Orientation == FrameBufferOrientationRightUp) {
++          ImagePixel = &Image[(Height - 1 - Column) * Stride + Line];
++        } else {
++          ImagePixel = &Image[Column * Stride + (Width - 1 - Line)];
++        }
++
++        if (ToPanel) {
++          *PanelPixel = *ImagePixel;
++        } else {
++          *ImagePixel = *PanelPixel;
++        }
++      }
++    }
++  }
++}
++
++/**
++  Blt() implementation for the landscape mode. Has to be called at TPL_NOTIFY.
++
++  See GraphicsOutputBlt() for a description of the parameters.
++
++  @retval RETURN_SUCCESS            The operation was performed.
++  @retval RETURN_INVALID_PARAMETER  The parameters aren't valid.
++**/
++RETURN_STATUS
++RotationBlt (
++  IN     GRAPHICS_OUTPUT_PRIVATE_DATA       *Private,
++  IN OUT EFI_GRAPHICS_OUTPUT_BLT_PIXEL      *BltBuffer  OPTIONAL,
++  IN     EFI_GRAPHICS_OUTPUT_BLT_OPERATION  BltOperation,
++  IN     UINTN                              SourceX,
++  IN     UINTN                              SourceY,
++  IN     UINTN                              DestinationX,
++  IN     UINTN                              DestinationY,
++  IN     UINTN                              Width,
++  IN     UINTN                              Height,
++  IN     UINTN                              Delta
++  )
++{
++  RETURN_STATUS                  Status;
++  EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *Image;
++  UINTN                          Stride;
++
++  if ((BltBuffer == NULL) && (BltOperation != EfiBltVideoToVideo)) {
++    return RETURN_INVALID_PARAMETER;
++  }
++
++  Stride = (Delta == 0) ? Width : Delta / sizeof (EFI_GRAPHICS_OUTPUT_BLT_PIXEL);
++
++  switch (BltOperation) {
++    case EfiBltVideoFill:
++      if (!RotationTranslate (Private, &DestinationX, &DestinationY, Width, Height)) {
++        return RETURN_INVALID_PARAMETER;
++      }
++
++      return FrameBufferBlt (
++               Private->FrameBufferBltLibConfigure,
++               BltBuffer,
++               EfiBltVideoFill,
++               0,
++               0,
++               DestinationX,
++               DestinationY,
++               Height,
++               Width,
++               0
++               );
++
++    case EfiBltVideoToVideo:
++      if (!RotationTranslate (Private, &SourceX, &SourceY, Width, Height) ||
++          !RotationTranslate (Private, &DestinationX, &DestinationY, Width, Height))
++      {
++        return RETURN_INVALID_PARAMETER;
++      }
++
++      return FrameBufferBlt (
++               Private->FrameBufferBltLibConfigure,
++               NULL,
++               EfiBltVideoToVideo,
++               SourceX,
++               SourceY,
++               DestinationX,
++               DestinationY,
++               Height,
++               Width,
++               0
++               );
++
++    case EfiBltBufferToVideo:
++      if (!RotationTranslate (Private, &DestinationX, &DestinationY, Width, Height)) {
++        return RETURN_INVALID_PARAMETER;
++      }
++
++      Image = &BltBuffer[SourceY * Stride + SourceX];
++      RotationConvert (Private->Orientation, TRUE, Image, Stride, Width, Height, Private->RotationBuffer);
++
++      return FrameBufferBlt (
++               Private->FrameBufferBltLibConfigure,
++               Private->RotationBuffer,
++               EfiBltBufferToVideo,
++               0,
++               0,
++               DestinationX,
++               DestinationY,
++               Height,
++               Width,
++               0
++               );
++
++    case EfiBltVideoToBltBuffer:
++      if (!RotationTranslate (Private, &SourceX, &SourceY, Width, Height)) {
++        return RETURN_INVALID_PARAMETER;
++      }
++
++      Status = FrameBufferBlt (
++                 Private->FrameBufferBltLibConfigure,
++                 Private->RotationBuffer,
++                 EfiBltVideoToBltBuffer,
++                 SourceX,
++                 SourceY,
++                 0,
++                 0,
++                 Height,
++                 Width,
++                 0
++                 );
++      if (!RETURN_ERROR (Status)) {
++        Image = &BltBuffer[DestinationY * Stride + DestinationX];
++        RotationConvert (Private->Orientation, FALSE, Image, Stride, Width, Height, Private->RotationBuffer);
++      }
++
++      return Status;
++
++    default:
++      return RETURN_INVALID_PARAMETER;
++  }
++}
++
++/**
++  Convert the boot logo to panel coordinates.
++
++  Operating systems draw the logo found in the BGRT to the linear framebuffer
++  of the native mode, but it was registered using landscape coordinates. This
++  has to be done before the BGRT is created, which happens in a TPL_CALLBACK
++  notify function of the same event.
++
++  @param[in]  Event    The Event that is being processed.
++  @param[in]  Context  Pointer to the driver's private data.
++**/
++VOID
++EFIAPI
++RotationReadyToBoot (
++  IN EFI_EVENT  Event,
++  IN VOID       *Context
++  )
++{
++  EFI_STATUS                     Status;
++  GRAPHICS_OUTPUT_PRIVATE_DATA   *Private;
++  EDKII_BOOT_LOGO2_PROTOCOL      *BootLogo;
++  EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *Logo;
++  EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *PanelLogo;
++  UINTN                          X;
++  UINTN                          Y;
++  UINTN                          Width;
++  UINTN                          Height;
++
++  Private = (GRAPHICS_OUTPUT_PRIVATE_DATA *)Context;
++
++  Status = gBS->LocateProtocol (&gEdkiiBootLogo2ProtocolGuid, NULL, (VOID **)&BootLogo);
++  if (EFI_ERROR (Status)) {
++    return;
++  }
++
++  Status = BootLogo->GetBootLogo (BootLogo, &Logo, &X, &Y, &Width, &Height);
++  if (EFI_ERROR (Status) || (Logo == Private->ConvertedLogo)) {
++    return;
++  }
++
++  if (!RotationTranslate (Private, &X, &Y, Width, Height)) {
++    return;
++  }
++
++  PanelLogo = AllocatePool (Width * Height * sizeof (*PanelLogo));
++  if (PanelLogo == NULL) {
++    return;
++  }
++
++  RotationConvert (Private->Orientation, TRUE, Logo, Width, Width, Height, PanelLogo);
++  Status = BootLogo->SetBootLogo (BootLogo, PanelLogo, X, Y, Height, Width);
++  FreePool (PanelLogo);
++
++  //
++  // The logo stays registered if the BGRT couldn't be created. Remember it to
++  // not rotate it once more with the next boot attempt.
++  //
++  if (!EFI_ERROR (Status) &&
++      !EFI_ERROR (BootLogo->GetBootLogo (BootLogo, &Logo, &X, &Y, &Width, &Height)))
++  {
++    Private->ConvertedLogo = Logo;
++  }
++}
+diff --git a/UefiPayloadPkg/Include/Coreboot.h b/UefiPayloadPkg/Include/Coreboot.h
+index 3943732ed..a5ce0645b 100644
+--- a/UefiPayloadPkg/Include/Coreboot.h
++++ b/UefiPayloadPkg/Include/Coreboot.h
+@@ -224,8 +224,14 @@ struct cb_framebuffer {
+   UINT8     blue_mask_size;
+   UINT8     reserved_mask_pos;
+   UINT8     reserved_mask_size;
++  UINT8     orientation;
+ };
+ 
++#define CB_FB_ORIENTATION_NORMAL     0
++#define CB_FB_ORIENTATION_BOTTOM_UP  1
++#define CB_FB_ORIENTATION_LEFT_UP    2
++#define CB_FB_ORIENTATION_RIGHT_UP   3
++
+ #define CB_TAG_VDAT  0x0015
+ struct cb_vdat {
+   UINT32    tag;
+diff --git a/UefiPayloadPkg/Include/Guid/FrameBufferOrientationGuid.h b/UefiPayloadPkg/Include/Guid/FrameBufferOrientationGuid.h
+new file mode 100644
+index 000000000..e1697ec9d
+--- /dev/null
++++ b/UefiPayloadPkg/Include/Guid/FrameBufferOrientationGuid.h
+@@ -0,0 +1,29 @@
++/** @file
++  This file defines the hob structure describing how the panel behind the
++  bootloader provided framebuffer is mounted in the device.
++
++  SPDX-License-Identifier: BSD-2-Clause-Patent
++
++**/
++
++#pragma once
++
++///
++/// Framebuffer orientation GUID
++///
++extern EFI_GUID  gUefiPayloadFrameBufferOrientationHobGuid;
++
++///
++/// The side of the panel (in framebuffer coordinates) which is facing up when
++/// the device is held the way it is meant to be used.
++///
++typedef enum {
++  FrameBufferOrientationNormal,
++  FrameBufferOrientationBottomUp,
++  FrameBufferOrientationLeftUp,
++  FrameBufferOrientationRightUp
++} FRAME_BUFFER_ORIENTATION;
++
++typedef struct {
++  UINT32    Orientation;    ///< FRAME_BUFFER_ORIENTATION
++} FRAME_BUFFER_ORIENTATION_INFO;
+diff --git a/UefiPayloadPkg/Library/CbParseLib/CbParseLib.c b/UefiPayloadPkg/Library/CbParseLib/CbParseLib.c
+index 72bc208dd..dbca5eabf 100644
+--- a/UefiPayloadPkg/Library/CbParseLib/CbParseLib.c
++++ b/UefiPayloadPkg/Library/CbParseLib/CbParseLib.c
+@@ -9,6 +9,7 @@
+ 
+ #include <PiPei.h>
+ #include <Uefi/UefiBaseType.h>
++#include <Guid/FrameBufferOrientationGuid.h>
+ #include <Library/HobLib.h>
+ #include <Library/BaseLib.h>
+ #include <Library/BaseMemoryLib.h>
+@@ -505,6 +506,45 @@ ParseSerialInfo (
+   return RETURN_SUCCESS;
+ }
+ 
++/**
++  Pass the panel orientation reported by coreboot on to the DXE phase.
++
++  Nothing is reported for panels which are mounted upright, or if coreboot is
++  too old to know about the orientation.
++
++  @param  CbFbRec    Pointer to the coreboot framebuffer record.
++
++**/
++STATIC
++VOID
++BuildFrameBufferOrientationHob (
++  IN struct cb_framebuffer  *CbFbRec
++  )
++{
++  FRAME_BUFFER_ORIENTATION_INFO  Info;
++
++  if (CbFbRec->size < OFFSET_OF (struct cb_framebuffer, orientation) + sizeof (CbFbRec->orientation)) {
++    return;
++  }
++
++  switch (CbFbRec->orientation) {
++    case CB_FB_ORIENTATION_BOTTOM_UP:
++      Info.Orientation = FrameBufferOrientationBottomUp;
++      break;
++    case CB_FB_ORIENTATION_LEFT_UP:
++      Info.Orientation = FrameBufferOrientationLeftUp;
++      break;
++    case CB_FB_ORIENTATION_RIGHT_UP:
++      Info.Orientation = FrameBufferOrientationRightUp;
++      break;
++    default:
++      return;
++  }
++
++  DEBUG ((DEBUG_INFO, "orientation: 0x%x\n", CbFbRec->orientation));
++  BuildGuidDataHob (&gUefiPayloadFrameBufferOrientationHobGuid, &Info, sizeof (Info));
++}
++
+ /**
+   Find the video frame buffer information
+ 
+@@ -567,6 +607,8 @@ ParseGfxInfo (
+   GfxInfo->FrameBufferBase = CbFbRec->physical_address;
+   GfxInfo->FrameBufferSize = CbFbRec->bytes_per_line *  CbFbRec->y_resolution;
+ 
++  BuildFrameBufferOrientationHob (CbFbRec);
++
+   return RETURN_SUCCESS;
+ }
+ 
+diff --git a/UefiPayloadPkg/Library/CbParseLib/CbParseLib.inf b/UefiPayloadPkg/Library/CbParseLib/CbParseLib.inf
+index 7680271e8..c86df25b0 100644
+--- a/UefiPayloadPkg/Library/CbParseLib/CbParseLib.inf
++++ b/UefiPayloadPkg/Library/CbParseLib/CbParseLib.inf
+@@ -28,6 +28,9 @@
+   MdeModulePkg/MdeModulePkg.dec
+   UefiPayloadPkg/UefiPayloadPkg.dec
+ 
++[Guids]
++  gUefiPayloadFrameBufferOrientationHobGuid
++
+ [LibraryClasses]
+   BaseLib
+   BaseMemoryLib
+diff --git a/UefiPayloadPkg/UefiPayloadPkg.dec b/UefiPayloadPkg/UefiPayloadPkg.dec
+index bba04554f..cb402c009 100644
+--- a/UefiPayloadPkg/UefiPayloadPkg.dec
++++ b/UefiPayloadPkg/UefiPayloadPkg.dec
+@@ -45,6 +45,7 @@
+   gSpiFlashInfoGuid        = { 0x2d4aac1b, 0x91a5, 0x4cd5, { 0x9b, 0x5c, 0xb4, 0x0f, 0x5d, 0x28, 0x51, 0xa1 } }
+   gSmmRegisterInfoGuid     = { 0xaa9bd7a7, 0xcafb, 0x4499, { 0xa4, 0xa9, 0xb, 0x34, 0x6b, 0x40, 0xa6, 0x22 } }
+   gS3CommunicationGuid     = { 0x88e31ba1, 0x1856, 0x4b8b, { 0xbb, 0xdf, 0xf8, 0x16, 0xdd, 0x94, 0xa, 0xef } }
++  gUefiPayloadFrameBufferOrientationHobGuid = { 0x3dd2f5cd, 0x0d1c, 0x4d2a, { 0x9b, 0x0e, 0x5c, 0x31, 0x5a, 0x8e, 0x6f, 0x47 } }
+   gUplPciSegmentInfoHobGuid = {0x37e0e3a9, 0xb3fc, 0x4e85, { 0x97, 0x2b, 0x40, 0x82, 0xfc, 0x79, 0x40, 0x54 } }
+ 
+   gEfiSmmStoreInfoHobGuid  = { 0xf585ca19, 0x881b, 0x44fb, { 0x3f, 0x3d, 0x81, 0x89, 0x7c, 0x57, 0xbb, 0x01 } }

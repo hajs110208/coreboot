@@ -15,6 +15,7 @@ build_one() {
 CONFIG_BOARD_EMULATION_QEMU_X86_Q35=y
 # CONFIG_VPD is not set
 CONFIG_EDK2_TAG_OR_REV="origin/uefipayload_rwl_2612"
+CONFIG_EDK2_PATCHES="payloads/external/edk2/patches/orientation"
 CONFIG_EDK2_DISABLE_TPM=y
 # CONFIG_SMMSTORE is not set
 # CONFIG_EDK2_HAVE_EFI_SHELL is not set
