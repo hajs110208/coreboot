@@ -52,18 +52,10 @@ jobs:
         run: make crossgcc-i386 CPUS="$(nproc)" BUILDGCC_OPTIONS="-m --nocolor"
 
   rwl:
-    name: RW_LEGACY payload (${{ matrix.name }})
+    name: RW_LEGACY payloads
     needs: toolchain
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: rwl_payload
-            variant: ''
-          - name: rwl_payload_cml
-            variant: cml
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
 
@@ -83,23 +75,33 @@ jobs:
 
       - name: Build
         run: |
-          ./build-rwl_payload.sh ${{ matrix.variant }}
-          mkdir artifact
-          mv ${{ matrix.name }}.fd artifact/
-          # Only created for the default variant, see build-rwl_payload.sh
-          if [ -f rwl_altfw-jsl.bin ]; then
-            mv rwl_altfw-jsl.bin artifact/
-            cp install-rwl.sh artifact/
-          fi
-          cd artifact
-          for f in *.fd *.bin; do
-            [ ! -f "$f" ] || sha256sum "$f" | tee "$f.sha256"
+          ./build-rwl_payload.sh
+          for name in rwl_payload rwl_payload_cml rwl_payload_str; do
+            mkdir -p "artifact/$name"
+            mv "$name.fd" "artifact/$name/"
+          done
+          mv rwl_altfw-jsl.bin artifact/rwl_payload/
+          cp install-rwl.sh artifact/rwl_payload/
+          for f in artifact/*/*.fd artifact/*/*.bin; do
+            (cd "$(dirname "$f")" && f=$(basename "$f") && sha256sum "$f" | tee "$f.sha256")
           done
 
       - uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.name }}
-          path: artifact/
+          name: rwl_payload
+          path: artifact/rwl_payload/
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rwl_payload_cml
+          path: artifact/rwl_payload_cml/
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rwl_payload_str
+          path: artifact/rwl_payload_str/
           if-no-files-found: error
 
   rom:
